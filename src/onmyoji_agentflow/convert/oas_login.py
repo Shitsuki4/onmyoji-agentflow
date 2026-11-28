@@ -59,6 +59,14 @@ LOGIN_PINS = {
     ('tasks/base_task.py', 'BaseTask.ocr_appear'): "a8b4579fbca1274dfdeba4dfe2dc012738be7d682c6631946c0d716b281d1cd5",
     ('tasks/base_task.py', 'BaseTask.ocr_appear_click'): "899b7ffb2045f42e893eb7e750f7959d416fc33514188fee298423764c8aee8b",
     ('module/atom/ocr.py', 'RuleOcr.coord'): "f766c4a32388b66ab7fa6cf9da8891b7621de01fc3e94337855e335d8ebe75eb",
+    # Reuse the fixed compact-314 OCR owner fingerprints from oas_battle.
+    ('module/atom/ocr.py', 'RuleOcr'): "5c0d51a77a92d03f5700d01625ff5a71ce768a4ac7321a91a7f0f8dfa8a8a3e1",
+    ('module/ocr/base_ocr.py', 'BaseCor'): "8135824553b35f3f4052e71f642434ffcbcc71431cf0b85af53f2cc53752df7d",
+    ('module/ocr/base_ocr.py', 'enlarge_canvas'): "5a9dedf5b9e919d6a00bdba7973b749c32128acd7448d81c9ef4447b564a3981",
+    ('module/ocr/ppocr.py', 'sorted_boxes'): "65fe302c9308f72f94b9bf828a4f2a82c23494b9a6f6d7afe2c2d48f8caeaa0d",
+    ('module/ocr/sub_ocr.py', 'Full'): "bd2724b2b1b884b0dc4bad8ef9e1bc232517830f160505fb0278f0b35fb06a92",
+    ('module/ocr/utils.py', '_merge_area'): "cc2d5c43db5455a58d4f4dab5d767b8761bdb9a53ea16c665a8c8a98353449f3",
+    ('module/ocr/utils.py', 'merge_area'): "dcff3d0be628544948975db099cffd68dc17c0084b2346819a2bc7d325e53aae",
     ('tasks/GameUi/default_pages.py', 'handle_login_page'): "0851c8acdd999f41d3eb6207dd8e663dd269419eb0de16ca56a319b06781f0e4",
     ('tasks/GameUi/assets.py', 'GameUiAssets'): "f18d3324416fcb59ab86ad2e9320762fdeefef138be6bd256dd619da88fa433f",
     ('tasks/Component/GeneralBuff/assets.py', 'GeneralBuffAssets'): "53b30d44c5023f21c3374808cf3c81bb7e99285166e2bb1483f3e26b01a8ec65",
@@ -331,8 +339,18 @@ class _LoginBuilder:
         self.click("dismiss_genie", phase, (138, 141), "I_LOGIN_LOGIN_ONMYOJI_GENIE", 0)
 
         chooser = self.image("I_LOGIN_SPECIFIC_SERVE")
-        self.block("missing_login_character", phase, (143, 152), "Bind an explicit character for the role selector",
-                   chooser, {"expr": "login_character == ''"})
+        # BaseCor.filter('', exact=False) selects every eligible OCR box.
+        # Full then merges XYWH as min(x/y), max(width/height), not first-row
+        # selection or an outer union. Reuse the chooser and same-server owners.
+        # Native default-only safety adaptation: the chooser may remain visible
+        # under an unrelated confirmation. Reject that context before any OCR,
+        # including in the full-state fresh recheck before dispatch.
+        default_context = {"all": [chooser, {"not": {"any": [
+            self.image("I_UI_CONFIRM", task="GlobalGame"),
+            self.image("I_UI_CONFIRM_SAMLL", task="GlobalGame"),
+        ]}}]}
+        self.login_ocr("select_default_character", "O_LOGIN_SPECIFIC_SERVE", 600, default_context,
+                       (143, 152), "same_server", full=True, source_empty=True)
         self.login_ocr("select_character", "O_LOGIN_SPECIFIC_SERVE", 600, chooser,
                        (143, 152), "same_server", full=True)
         create_account = self.image("I_CREATE_ACCOUNT")
@@ -432,13 +450,16 @@ class _LoginBuilder:
             states.append(state)
         self.raw["states"] = states
 
-    def login_ocr(self, state, name, interval, context, lines, destination, *, full=False):
+    def login_ocr(self, state, name, interval, context, lines, destination, *, full=False, source_empty=False):
         _, fields, _ = self.sources.asset("tasks/Restart/assets.py", "RestartAssets", name)
         region = list(fields["roi"])
         stamp = self.var("interval_" + name.lower())
         self.raw["vars"][stamp] = -1_000_000
         ready = f"elapsed_ms - {stamp} > {interval}"
-        if full:
+        if full and source_empty:
+            guard = f"login_character == '' and {ready}"
+            condition = {"ocr_full": {"region": region, "keyword": "", "empty_keyword": "source"}}
+        elif full:
             guard = f"login_character != '' and {ready}"
             condition = {"ocr_full": {"region": region, "keyword_var": "login_character",
                                       "evidence": "complete_keyword"}}
@@ -670,7 +691,14 @@ def _compile_fragment(source_root, resource_dir, prefix, *, android_login):
             "Every Android screenshot refreshes the controller's raw dimensions. The login states "
             "wait for a native 1280x720 screenshot before evaluating their controls.",
             "Courtyard confirmation requires three eligible frames and more than 1.5 seconds on the monotonic clock",
-            "Role selection requires a complete literal OCR keyword and uses its current matched box",
+            "Named role selection requires a complete literal OCR keyword and uses its current matched box",
+            "Default login_character='' explicitly enables source empty-keyword Full OCR in ROI (110,120,350,600): "
+            "all score-eligible boxes are selected and merged as min(x), min(y), max(width), max(height), "
+            "not first-row selection or an outer union. The fresh role-page marker and screen size own the input; "
+            "a default-only native safety adaptation also excludes identified GlobalGame I_UI_CONFIRM/I_UI_CONFIRM_SAMLL "
+            "overlays before OCR at selection and fresh recheck. Named selection and the source same-server loop are unchanged. "
+            "click_found randomizes within that current result, then the existing same-server loop owns continuation. "
+            "No OCR result sends no input; a dispatched click does not verify character/account identity or task completion",
             "Phone prompt cancellation follows LoginHandler._app_handle_login:125-132: dispatch the source opener, "
             "resume inherited screenshot/_burst in the prompt phase, then dispatch only I_UI_CANCEL_SAMLL and return to login; "
             "no phone entry or binding submission; unrelated confirmations retain the bind_phone review obligation",
