@@ -12,10 +12,13 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 from ..log import logger
+from ..source_swipe import (bezier_shell_wait_ms, resolve_bezier_shell, sample_bezier_shell,
+                            validate_source_rect)
 from .humanize import (HumanizeConfig, after_delay_ms, pick_point, press_ms, resolve_assttyys_seed,
                        swipe_points)
 
 DEV_W, DEV_H = 1280, 720
+_SOURCE_UNSET = object()
 
 
 def validate_press_ms(press_ms: int) -> int:
@@ -153,20 +156,45 @@ class Controller:
         self.sleep(after_delay_ms(self.hcfg, delay_ms) / 1000)
         return x, y
 
-    def swipe(self, start_rect, end_rect, delay_ms: int = 500, duration_ms: tuple[int, int] | None = None):
+    def swipe(self, start_rect, end_rect, delay_ms: int = 500, duration_ms: tuple[int, int] | None = None,
+              *, assttyys_source=_SOURCE_UNSET):
+        source_info = None
+        if assttyys_source is not _SOURCE_UNSET:
+            if self.hcfg.style != "assttyys":
+                raise ValueError("assttyys_source requires assttyys style")
+            base, jitter = resolve_bezier_shell(assttyys_source, duration_ms)
+            validate_source_rect(start_rect)
+            validate_source_rect(end_rect)
+            source_info = {
+                "requested": dict(assttyys_source), "actual_shape": "straight",
+                "effective_base_sleep_ms": base,
+                "effective_random_sleep_ms": jitter,
+                "post_wait_policy": "duration+200+uniform_int",
+            }
         self._check_assttyys_seed()
         cfg = self.hcfg
         if duration_ms:
             cfg = HumanizeConfig(**{**cfg.__dict__, "swipe_duration_ms": tuple(duration_ms)})
-        p1, p2, dur = swipe_points(start_rect, end_rect, cfg)
-        self.ops.append({"op": "swipe", "from": list(p1), "to": list(p2), "duration_ms": dur,
-                         "observe": self.observe})
+        if source_info is None:
+            p1, p2, dur = swipe_points(start_rect, end_rect, cfg)
+        else:
+            p1, p2, dur = sample_bezier_shell(start_rect, end_rect, duration_ms)
+        op = {"op": "swipe", "from": list(p1), "to": list(p2), "duration_ms": dur,
+              "observe": self.observe}
+        if source_info is not None:
+            op["assttyys_source"] = source_info
+        self.ops.append(op)
         if not self.observe:
             if self.hcfg.style == "assttyys":
                 self.device.assttyys_swipe(self.to_device(*p1), self.to_device(*p2), dur)
             else:
                 self.device.swipe(self.to_device(*p1), self.to_device(*p2), dur)
-        self.sleep(after_delay_ms(self.hcfg, delay_ms) / 1000)
+        if source_info is None:
+            self.sleep(after_delay_ms(self.hcfg, delay_ms) / 1000)
+        else:
+            wait_ms = bezier_shell_wait_ms(dur, source_info["effective_random_sleep_ms"])
+            source_info["post_wait_ms"] = wait_ms
+            self.sleep(wait_ms / 1000)
         return p1, p2
 
     def back(self, delay_ms: int = 800):

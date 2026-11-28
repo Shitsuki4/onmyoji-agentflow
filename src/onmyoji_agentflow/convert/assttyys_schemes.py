@@ -205,7 +205,7 @@ def _source_reruns(packet, catalog, label, *, local_notifications, local_targets
 
 def compile_assttyys_scheme(stage_root, title, *, device_hash31=None,
                             config_overrides=None, common_overrides=None, local_notifications=False,
-                            close_apps=None):
+                            close_apps=None, source_tap_type=None):
     """Return a guarded candidate and its remaining source obligations.
 
     Unknown components, mismatching catalogs and unbound targets raise an
@@ -214,6 +214,7 @@ def compile_assttyys_scheme(stage_root, title, *, device_hash31=None,
     a local notification profile. An empty list represents no associated apps.
     This entry point does not submit approval proposals.
     """
+    team_handlers._validate_source_tap_type(source_tap_type)
     if close_apps is not None:
         if (not local_notifications or not isinstance(close_apps, dict) or set(close_apps) != {"packages", "mode"}
                 or close_apps["mode"] not in ("shell", "android api") or not isinstance(close_apps["packages"], list)
@@ -389,7 +390,8 @@ def compile_assttyys_scheme(stage_root, title, *, device_hash31=None,
                     actual[key] = float(value) if "." in value else int(value)
         result = team_handlers.team_workflow(
             entry["workflow"], models, scheme=scheme, config_overrides=overrides, common_overrides=common_overrides,
-            supported_primitives=("handler_control", "scheme_transition"))
+            supported_primitives=("handler_control", "scheme_transition"),
+            **({"source_tap_type": source_tap_type} if source_tap_type is not None else {}))
         if close_apps and close_apps["packages"]:
             result["workflow"]["vars"][_CLOSE_APP_ATTEMPT] = 0
         if retreat_bound:

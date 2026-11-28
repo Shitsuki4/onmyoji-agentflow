@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..errors import WorkflowError
+from ..source_swipe import resolve_bezier_shell
 from ..yamlio import dump_yaml, load_yaml
 from .expr import compile_expr, names_in
 
@@ -591,6 +592,13 @@ def validate_action(a, resources: dict, variables: set, where: str):
     if not isinstance(a, dict) or len(set(a) & ACTION_KEYS) != 1:
         raise WorkflowError(f"{where}: 动作必须恰好是 {sorted(ACTION_KEYS)} 之一")
     key = next(iter(set(a) & ACTION_KEYS))
+    if "assttyys_source" in a:
+        if key != "swipe":
+            raise WorkflowError(f"{where}: assttyys_source is only valid on swipe actions")
+        try:
+            resolve_bezier_shell(a["assttyys_source"], a.get("duration_ms"))
+        except ValueError as error:
+            raise WorkflowError(f"{where}: {error}") from None
     if "tap_id" in a and (key not in ("click", "click_found", "click_random") or not _valid_tap_id(a["tap_id"])):
         raise WorkflowError(f"{where}: tap_id 只能标识点击动作")
     if "recheck" in a and (type(a["recheck"]) is not bool or key not in (
