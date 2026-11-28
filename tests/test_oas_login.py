@@ -17,6 +17,7 @@ from onmyoji_agentflow.device.adb import AdbDevice, ONMYOJI_PACKAGE
 from onmyoji_agentflow.device.base import Controller
 from onmyoji_agentflow.device.replay import ReplayDevice
 from onmyoji_agentflow.errors import DeviceError, WorkflowError
+from onmyoji_agentflow.vision import ocr
 from onmyoji_agentflow.vision.ocr import FullOcrArea
 from onmyoji_agentflow.workflow import engine
 from onmyoji_agentflow.workflow.schema import load_workflow
@@ -67,6 +68,30 @@ def test_harvest_rejects_changed_plain_zidu_match_body(fixed_assets, monkeypatch
         compile_login_harvest(upstream, resources / "upstream/oas")
 
 
+@pytest.mark.parametrize("relative,symbol", [
+    ("module/ocr/base_ocr.py", "BaseCor"),
+    ("module/ocr/sub_ocr.py", "Full"),
+    ("module/ocr/utils.py", "_merge_area"),
+    ("module/ocr/utils.py", "merge_area"),
+])
+def test_android_login_rejects_changed_source_empty_ocr_owners(fixed_assets, monkeypatch, relative, symbol):
+    upstream, resources = fixed_assets
+    original_node = _Sources.node
+
+    def changed_node(sources, path, selector):
+        node = original_node(sources, path, selector)
+        if (path, selector) == (relative, symbol):
+            # Static AST snapshot only: no upstream import, execution or edit.
+            node = copy.deepcopy(node)
+            node.body = [ast.Pass()]
+        return node
+
+    monkeypatch.setattr(_Sources, "node", changed_node)
+    with pytest.raises(ValueError) as error:
+        compile_android_login(upstream, resources / "upstream/oas")
+    assert str(error.value) == f"Review changed login/harvest source: {relative}::{symbol}"
+
+
 @pytest.fixture
 def screen(login, monkeypatch):
     """Replay named template matches without overlap between unrelated OAS templates."""
@@ -86,6 +111,32 @@ def screen(login, monkeypatch):
 
     monkeypatch.setattr(engine, "match_template", match)
     return frame
+
+
+@pytest.fixture
+def source_empty_model(monkeypatch):
+    """Synthetic detections, not live OCR; native Full and Runner are not stubbed.
+
+    The existing screen fixture supplies symbolic page markers. Each backend
+    result is keyed by a synthetic frame's pixels after the real source ROI
+    crop/padding, never by an injected final OCR area or click rectangle.
+    """
+    def install(*presets):
+        rows_by_frame = {int(frame[0, 0, 0]): rows for frame, rows in presets}
+        calls = []
+
+        def detect(image, **options):
+            key = int(image[0, 0, 0])
+            calls.append(key)
+            assert image.shape == (608, 608, 3)
+            assert options == {"use_det": True, "use_cls": False, "use_rec": True}
+            return [([[x, y], [x + w, y], [x + w, y + h], [x, y + h]], text, score)
+                    for x, y, w, h, text, score in rows_by_frame[key]], None
+
+        monkeypatch.setattr(ocr, "_get_single_engine", lambda: detect)
+        return calls
+
+    return install
 
 
 def run(wf, frames, *, params=None, initial=None, use_inputs=False, clock=None, full_ocr_reader=None,
@@ -692,6 +743,191 @@ def test_login_requires_third_confirmed_courtyard_sample_and_defaults_to_harvest
     assert recorded["oas_login_confirm_courtyard"] - recorded["oas_login_start_login"] > 1.5
 
 
+def test_default_character_uses_fresh_native_source_merge_and_same_server_owners(login, screen, source_empty_model):
+    before = screen("I_LOGIN_SPECIFIC_SERVE")
+    fresh = screen("I_LOGIN_SPECIFIC_SERVE")
+    same_server = screen("I_LOGIN_SPECIFIC_SERVE")
+    courtyard = screen("I_BUFF_1", "I_MAIN_GOTO_SHIKIGAMI_RECORDS")
+    calls = source_empty_model(
+        (before, [(20, 10, 30, 20, "旧角色", .9)]),
+        (fresh, [(80, 80, 100, 60, "角色乙", .9), (20, 40, 40, 20, "角色甲", .6)]))
+    runners, taps_at_confirmation = [], []
+
+    def move_before_recheck(runner, device, _clock, data):
+        if data["state"] == "oas_login_select_default_character":
+            assert not runners and device.index == 0
+            runners.append(runner)
+            device.index = 1
+        elif data["state"] == "oas_login_confirm_same_server":
+            taps_at_confirmation.append(list(runner._recent_taps))
+
+    result, device, snapshots = run_invitation(
+        login, [before, fresh, same_server, courtyard], params={"enable_harvest": False},
+        on_state=move_before_recheck)
+    assert result.status == "success" and result.business_result == "unknown", result.summary()
+    assert calls == [int(before[0, 0, 0]), int(fresh[0, 0, 0])]
+    assert len(device.inputs) == result.actions == 2
+    assert [op["rect"] for op in runners[0].ctl.ops] == [
+        [130, 160, 230, 220], login.resources["Restart::C_LOGIN_ENSURE_LOGIN_CHARACTER_IN_SAME_SVR"]["rect"]]
+    _, x, y = device.inputs[0]
+    assert 130 <= x <= 230 and 160 <= y <= 220
+    names = visited(result)
+    ordered = ["select_default_character", "confirm_same_server", "same_server_cleared",
+               "confirm_courtyard", "skip_harvest"]
+    assert [names.index(name) for name in ordered] == sorted(names.index(name) for name in ordered)
+    assert "select_character" not in names and "start_harvest" not in names
+    assert taps_at_confirmation == [["Restart::O_LOGIN_SPECIFIC_SERVE"]]
+    after_selection = next(values for state, values, _ in snapshots if state == "oas_login_confirm_same_server")
+    assert after_selection["oas_login_phase"] == "same_server"
+    assert after_selection["oas_login_interval_o_login_specific_serve"] >= 0
+    assert after_selection["oas_login_stall_long"] is False
+    contract = login.raw["harvest_contract"]
+    assert contract["complete"] is False and contract["original_task_complete"] is False
+    assert not any(item["id"] == "oas_login_missing_login_character" for item in contract["source_obligations"])
+
+
+def test_default_character_without_ocr_boxes_waits_without_input(login, screen, source_empty_model):
+    chooser = screen("I_LOGIN_SPECIFIC_SERVE")
+    calls = source_empty_model((chooser, []))
+    result, inputs = run(login, [chooser], params={"allow_login_restart": False},
+                         should_stop=lambda: len(calls) >= 2)
+    assert result.status == "stopped" and len(calls) == 2
+    assert result.actions == 0 and not inputs
+    assert "select_default_character" not in visited(result)
+    assert result.variables["oas_login_phase"] == "login"
+    assert result.variables["oas_login_interval_o_login_specific_serve"] == -1_000_000
+
+
+@pytest.mark.parametrize("confirmation", ["I_UI_CONFIRM", "I_UI_CONFIRM_SAMLL"])
+def test_default_character_coexisting_confirmation_blocks_selection_before_ocr(
+        login, screen, source_empty_model, confirmation):
+    # Synthetic page markers coexist; this is not an owner-gone control or
+    # live evidence. Valid model rows would authorize a click without the guard.
+    modal = screen("I_LOGIN_SPECIFIC_SERVE", confirmation)
+    calls = source_empty_model((modal, [(20, 10, 30, 20, "角色", .9)]))
+    checkpoints, runners = [], []
+
+    def stop_at_selection_or_wait(runner, _device, _clock, data):
+        if data["state"] in ("oas_login_select_default_character", "oas_login_login_wait"):
+            checkpoints.append(data["state"])
+            runners.append(runner)
+
+    result, device, _ = run_invitation(
+        login, [modal], params={"enable_harvest": False, "allow_login_restart": False},
+        on_state=stop_at_selection_or_wait, should_stop=lambda: bool(checkpoints))
+    assert result.status == "stopped", result.summary()
+    assert checkpoints == ["oas_login_login_wait"] and calls == []
+    assert result.actions == 0 and not device.inputs and not runners[0].ctl.ops
+    assert not runners[0]._recent_taps
+    assert result.variables["oas_login_phase"] == "login"
+    assert result.variables["oas_login_stall_long"] is True
+    assert result.variables["oas_login_interval_o_login_specific_serve"] == -1_000_000
+    assert "select_default_character" not in visited(result)
+    assert "confirm_same_server" not in visited(result) and "same_server_cleared" not in visited(result)
+
+
+@pytest.mark.parametrize("confirmation", ["I_UI_CONFIRM", "I_UI_CONFIRM_SAMLL"])
+def test_default_character_fresh_confirmation_with_chooser_still_visible_blocks_dispatch(
+        login, screen, source_empty_model, confirmation):
+    before = screen("I_LOGIN_SPECIFIC_SERVE")
+    fresh = screen("I_LOGIN_SPECIFIC_SERVE", confirmation)
+    calls = source_empty_model((before, [(20, 10, 30, 20, "角色", .9)]),
+                               (fresh, [(20, 10, 30, 20, "角色", .9)]))
+    runners, next_states = [], []
+
+    def show_modal_before_recheck(runner, device, _clock, data):
+        if data["state"] == "oas_login_select_default_character":
+            assert not runners and device.index == 0
+            runners.append(runner)
+            device.index = 1
+        elif runners:
+            # Bound a regressed run after any wrongly dispatched character tap;
+            # the fixed path fails its recheck before a next state is selected.
+            next_states.append(data["state"])
+
+    result, device, _ = run_invitation(
+        login, [before, fresh], params={"enable_harvest": False, "allow_login_restart": False},
+        on_state=show_modal_before_recheck, should_stop=lambda: bool(next_states))
+    assert result.status == "failed" and result.failure_kind == "recognition", result.summary()
+    assert calls == [int(before[0, 0, 0])] and not next_states
+    assert result.actions == 0 and not device.inputs and not runners[0].ctl.ops
+    assert not runners[0]._recent_taps
+    assert result.variables["oas_login_phase"] == "login"
+    assert result.variables["oas_login_stall_long"] is True
+    assert result.variables["oas_login_interval_o_login_specific_serve"] == -1_000_000
+    assert visited(result)[-1] == "select_default_character"
+    assert "confirm_same_server" not in visited(result) and "same_server_cleared" not in visited(result)
+
+
+@pytest.mark.parametrize("change", ["owner_gone", "wrong_size", "no_boxes", "out_of_frame",
+                                    "right_padding", "left_of_roi", "mixed_hidden_invalid"])
+def test_default_character_failed_fresh_recheck_sends_no_input_or_continuation(
+        login, screen, source_empty_model, change):
+    before = screen("I_LOGIN_SPECIFIC_SERVE")
+    fresh = screen() if change == "owner_gone" else screen("I_LOGIN_SPECIFIC_SERVE")
+    if change == "wrong_size":
+        fresh = cv2.resize(fresh, (640, 360))
+    rows = {
+        "no_boxes": [],
+        "right_padding": [(400, 30, 20, 25, "右侧填充", .9)],
+        "left_of_roi": [(-1, 30, 20, 25, "ROI左侧", .9)],
+        "mixed_hidden_invalid": [(20, 10, 145, 70, "正常", .9), (400, 30, 20, 25, "被合并隐藏", .9)],
+    }.get(change, [(0, 590, 30, 30, "越界", .9)])
+    calls = source_empty_model((before, [(20, 10, 30, 20, "角色", .9)]), (fresh, rows))
+    runners = []
+
+    def change_before_recheck(runner, device, _clock, data):
+        if data["state"] == "oas_login_select_default_character":
+            runners.append(runner)
+            device.index = 1
+
+    result, device, _ = run_invitation(login, [before, fresh], on_state=change_before_recheck)
+    invalid_geometry = change in ("out_of_frame", "right_padding", "left_of_roi", "mixed_hidden_invalid")
+    expected_kind = "workflow_error" if invalid_geometry else "recognition"
+    assert result.status == "failed" and result.failure_kind == expected_kind, result.summary()
+    assert result.actions == 0 and not device.inputs and not runners[0].ctl.ops
+    assert len(calls) == (1 if change in ("owner_gone", "wrong_size") else 2)
+    assert result.variables["oas_login_phase"] == "login"
+    assert result.variables["oas_login_stall_long"] is True
+    assert result.variables["oas_login_interval_o_login_specific_serve"] == -1_000_000
+    assert "confirm_same_server" not in visited(result) and "same_server_cleared" not in visited(result)
+
+
+@pytest.mark.parametrize("boundary", ["stop", "tap_loop"])
+def test_default_character_preserves_final_stop_and_prior_tap_loop_boundaries(
+        login, screen, source_empty_model, boundary):
+    chooser = screen("I_LOGIN_SPECIFIC_SERVE")
+    source_empty_model((chooser, [(20, 10, 30, 20, "角色", .9)]))
+    device = ReplayDevice([chooser], advance_on_input=True)
+    ctl = Controller(device, sleep=lambda _: None)
+    stopped, authorizations = False, []
+
+    def before_input(state, _action, _variables):
+        nonlocal stopped
+        authorizations.append(state["id"])
+        stopped = True
+
+    def seed_history(kind, _data):
+        if kind == "start" and boundary == "tap_loop":
+            runner._recent_taps.extend(["Restart::O_LOGIN_SPECIFIC_SERVE"] * 9)
+
+    runner = engine.Runner(login, ctl, params={"allow_login_restart": False, "enable_harvest": False},
+                           clock=FakeClock(.05), before_input=before_input, should_stop=lambda: stopped,
+                           on_event=seed_history)
+    result = runner.run()
+    assert result.actions == 0 and not device.inputs and not ctl.ops
+    assert result.variables["oas_login_phase"] == "login"
+    assert result.variables["oas_login_stall_long"] is True
+    assert result.variables["oas_login_interval_o_login_specific_serve"] == -1_000_000
+    if boundary == "stop":
+        assert result.status == "stopped" and authorizations == ["oas_login_select_default_character"]
+        assert not runner._recent_taps
+    else:
+        assert result.status == "failed" and not authorizations
+        assert visited(result)[-1] == "select_default_character_block_loop"
+        assert list(runner._recent_taps) == ["Restart::O_LOGIN_SPECIFIC_SERVE"] * 9
+
+
 def test_selected_character_is_literal_and_clicks_only_a_complete_box(login, screen):
     chooser = screen("I_LOGIN_SPECIFIC_SERVE")
     courtyard = screen("I_BUFF_1", "I_MAIN_GOTO_SHIKIGAMI_RECORDS")
@@ -705,6 +941,7 @@ def test_selected_character_is_literal_and_clicks_only_a_complete_box(login, scr
                          params={"login_character": "角色[.*]", "enable_harvest": False}, full_ocr_reader=read)
     assert result.status == "success"
     assert seen == ["角色[.*]", "角色[.*]"]
+    assert "select_character" in visited(result) and "select_default_character" not in visited(result)
     assert "confirm_same_server" in visited(result)
     (_, x, y), _ = inputs
     assert 150 <= x <= 200 and 160 <= y <= 185
@@ -871,12 +1108,10 @@ def test_bind_phone_prompt_stop_before_cancel_sends_no_further_input(login, scre
     assert not result.oas_wakes
 
 
-def test_empty_character_and_create_account_are_blocked_without_input(login, screen):
-    for image, state in (("I_LOGIN_SPECIFIC_SERVE", "missing_login_character"),
-                         ("I_CREATE_ACCOUNT", "restart_disabled")):
-        result, inputs = run(login, [screen(image)], params={"allow_login_restart": False})
-        assert result.status == "failed" and not inputs
-        assert visited(result)[-1] == state
+def test_create_account_is_blocked_without_input_when_restart_disabled(login, screen):
+    result, inputs = run(login, [screen("I_CREATE_ACCOUNT")], params={"allow_login_restart": False})
+    assert result.status == "failed" and not inputs
+    assert visited(result)[-1] == "restart_disabled"
 
 
 def test_two_distinct_restarts_require_two_approvals_then_handoff(login, screen):

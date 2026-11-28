@@ -1,6 +1,11 @@
 """Exercise the source-pinned 御灵 task loop without emulator inputs."""
+import ast
+import hashlib
+from datetime import time
 from pathlib import Path
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from helpers import FakeClock, blank
@@ -8,6 +13,7 @@ from onmyoji_agentflow.convert.oas import convert_task
 from onmyoji_agentflow.convert.oas_goryou import compile_goryou_candidate
 from onmyoji_agentflow.device.base import Controller
 from onmyoji_agentflow.device.replay import ReplayDevice
+from onmyoji_agentflow.errors import WorkflowError
 from onmyoji_agentflow.workflow import engine
 from onmyoji_agentflow.workflow.schema import load_workflow
 from test_navigation_family import converted, inert_source
@@ -25,7 +31,8 @@ def workflow(inert_source, converted):
 
 
 @pytest.fixture
-def frames(workflow, monkeypatch, request):
+def scene(workflow, monkeypatch):
+    """Synthetic visibility only; the real Runner still owns all transitions."""
     aliases = {Path(resource["path"]).name: key for key, resource in workflow.resources.items()
                if "::" in key and resource["type"] == "image"}
     contains = {}
@@ -33,7 +40,15 @@ def frames(workflow, monkeypatch, request):
     def frame(*visible):
         key = len(contains) + 20
         contains[key] = visible
-        return blank(key)
+        # A changed symbolic marker alone leaves uniform frames with the same
+        # perceptual hash. Give each scene reproducible, coarse visual texture;
+        # keep the marker pixel solely for the synthetic visibility lookup.
+        tiles = np.random.default_rng(key).integers(0, 2, size=(12, 20), dtype=np.uint8)
+        texture = np.repeat(np.repeat(tiles * 200 + 20, 60, axis=0), 64, axis=1)
+        image = blank(key)
+        image[:] = texture[:, :, None]
+        image[0, 0] = key
+        return image
 
     def match(image, path, *_args, **_kwargs):
         key = aliases[Path(path).name]
@@ -41,10 +56,15 @@ def frames(workflow, monkeypatch, request):
         return present, float(present), tuple(workflow.resources[key]["front"])
 
     monkeypatch.setattr(engine, "match_template", match)
+    return frame
+
+
+@pytest.fixture
+def frames(scene, request):
     challenge = ["GoryouRealm::I_GR_FIRE", "GoryouRealm::I_GR_UNLOCK", "GlobalGame::I_UI_BACK_YELLOW"]
     if getattr(request, "param", False):
         challenge.append("GameUi::I_CHECK_EXPLORATION")
-    return frame(*challenge), frame("GameUi::I_CHECK_EXPLORATION")
+    return scene(*challenge), scene("GameUi::I_CHECK_EXPLORATION")
 
 
 @pytest.mark.parametrize("tickets", [0, None, 3])
@@ -84,6 +104,9 @@ def test_goryou_does_not_send_a_second_challenge_if_the_page_stays_open(workflow
                            max_seconds=15).run()
     assert result.failed_state == "gr_challenge_unconfirmed", result.summary()
     assert len(device.inputs) == 1
+    assert result.variables["gr_attempts"] == result.variables["gr_ticket_receipts"] == 0
+    assert result.variables["gr_wins"] == 0 and not result.business_ok
+    assert "gr_ticket_spend_verified" not in [state for _, state in result.history]
 
 
 @pytest.mark.parametrize("frames", [True], indirect=True)
@@ -156,3 +179,161 @@ def test_missing_goryou_soul_group_refuses_input(workflow):
     result = engine.Runner(workflow, Controller(device, sleep=clock.sleep), clock=clock,
                            params={"goryou_switch_soul_enabled": True}).run()
     assert result.status == "failed" and result.failed_state == "gr_soul_unconfigured" and not device.inputs
+
+
+@pytest.mark.parametrize("seconds", [7200, 86399])
+def test_goryou_accepts_original_time_range_in_native_run(workflow, frames, seconds):
+    # Source Time is datetime.time, not an unrestricted duration or a one-hour cap.
+    source_time = time(seconds // 3600, seconds // 60 % 60, seconds % 60)
+    assert source_time.hour * 3600 + source_time.minute * 60 + source_time.second == seconds
+    assert workflow.param_defaults()["goryou_limit_seconds"] == 1800
+    clock = MillisecondClock()
+    device = ReplayDevice(list(frames), advance_on_input=True)
+    result = engine.Runner(
+        workflow, Controller(device, sleep=clock.sleep), clock=clock,
+        params={"goryou_limit_seconds": seconds, "goryou_limit_count": 0},
+        initial_vars={"gr_phase": "cycle"}, max_seconds=10,
+        single_ocr_reader=lambda *_: pytest.fail("Count exit must precede ticket OCR"),
+    ).run()
+    assert result.status == "success", result.summary()
+    assert result.variables["gr_exit_reason"] == "count_limit"
+    assert result.variables["gr_attempts"] == result.variables["gr_wins"] == 0
+    assert len(device.inputs) == 1  # Return only; no challenge or claimed victory.
+    assert not result.business_ok
+
+
+@pytest.mark.parametrize("seconds", [86400, -1, 1.5, True])
+def test_goryou_rejects_values_outside_source_whole_second_domain(workflow, seconds):
+    device = ReplayDevice([blank()])
+    with pytest.raises(WorkflowError, match="goryou_limit_seconds"):
+        engine.Runner(workflow, Controller(device, sleep=lambda _: None),
+                      params={"goryou_limit_seconds": seconds})
+    assert not device.inputs
+
+
+@pytest.mark.parametrize("initial_ms", [999, 1000, 1001])
+@pytest.mark.parametrize("frames", [True], indirect=True)
+def test_goryou_soft_time_boundary_precedes_ocr_and_requires_strict_return(
+        workflow, frames, initial_ms):
+    clock = MillisecondClock()
+    device = ReplayDevice(list(frames), advance_on_input=True)
+    reads, exits = [], []
+
+    def read_single(*_):
+        # An unreadable ticket must leave the cycle pending, not become zero.
+        reads.append(clock.ms)
+        return ""
+
+    def event(kind, payload):
+        if kind == "start":
+            # Move only the synthetic clock, after native initialization. No
+            # elapsed/counter/receipt/outcome variable is supplied or replaced.
+            clock.ms = initial_ms
+        elif kind == "state" and payload["state"] == "gr_time_limit":
+            exits.append(payload["vars"]["elapsed_ms"])
+
+    result = engine.Runner(
+        workflow, Controller(device, sleep=clock.sleep), clock=clock,
+        params={"goryou_limit_seconds": 1}, initial_vars={"gr_phase": "cycle"},
+        single_ocr_reader=read_single, on_event=event, max_seconds=10,
+    ).run()
+    assert result.status == "success", result.summary()
+    assert [state for _, state in result.history] == [
+        "gr_time_limit", "gr_back_to_exploration", "gr_returned_to_exploration"]
+    assert len(exits) == 1 and exits[0] >= 1000
+    if initial_ms < 1000:
+        assert reads and reads[0] == initial_ms and all(ms < 1000 for ms in reads)
+    else:
+        assert not reads  # >=, not >; the time gate wins even before ticket OCR.
+    assert result.variables["gr_exit_reason"] == "time_limit"
+    assert result.variables["gr_attempts"] == result.variables["gr_wins"] == 0
+    assert result.variables["gr_ticket_receipts"] == 0
+    assert len(device.inputs) == 1 and device.index == 1
+    assert not result.business_ok
+
+
+@pytest.mark.parametrize("count,seconds,reason", [
+    (0, 0, "count_limit"), (0, 1, "count_limit"), (30, 0, "time_limit"),
+])
+@pytest.mark.parametrize("frames", [True], indirect=True)
+def test_goryou_zero_count_time_precedence_is_source_order(workflow, frames, count, seconds, reason):
+    clock = MillisecondClock()
+    device = ReplayDevice(list(frames), advance_on_input=True)
+    result = engine.Runner(
+        workflow, Controller(device, sleep=clock.sleep), clock=clock,
+        params={"goryou_limit_count": count, "goryou_limit_seconds": seconds},
+        initial_vars={"gr_phase": "cycle"}, max_seconds=10,
+        single_ocr_reader=lambda *_: pytest.fail("Count/time gates must precede ticket OCR"),
+    ).run()
+    assert result.status == "success", result.summary()
+    assert result.variables["gr_exit_reason"] == reason
+    assert [state for _, state in result.history] == [
+        "gr_" + reason, "gr_back_to_exploration", "gr_returned_to_exploration"]
+    assert len(device.inputs) == 1
+    assert result.variables["gr_attempts"] == result.variables["gr_wins"] == 0
+    assert not result.business_ok
+
+
+@pytest.mark.parametrize("battle_elapsed_s", [0, 2000], ids=["two_cycles", "progress_beyond_one_hour"])
+def test_goryou_two_loss_cycles_keep_one_random_boss_and_count_attempts(
+        workflow, scene, monkeypatch, battle_elapsed_s):
+    # Two explicitly synthetic *losses*: all accounting and receipts must be
+    # produced by the native fragment. No winning state or counter is seeded.
+    challenge = ("GoryouRealm::I_GR_FIRE", "GoryouRealm::I_GR_UNLOCK", "GlobalGame::I_UI_BACK_YELLOW")
+    device = ReplayDevice([
+        scene("GameUi::I_CHECK_GORYOU"),
+        scene(*challenge), scene("Component_GeneralBattle::I_BATTLE_INFO"),
+        scene("Component_GeneralBattle::I_FALSE"),
+        scene(*challenge), scene("Component_GeneralBattle::I_BATTLE_INFO"),
+        scene("Component_GeneralBattle::I_FALSE"),
+        scene(*challenge), scene("GameUi::I_CHECK_EXPLORATION"),
+    ], advance_on_input=True)
+    # Replace only this module's RNG reference: humanized input randomness in
+    # other modules is untouched, and the real sample_int action still runs.
+    rng = Mock(wraps=engine.random)
+    rng.randint.return_value = 1
+    monkeypatch.setattr(engine, "random", rng)
+    clock = MillisecondClock()
+    selected, losses = [], []
+
+    def read_single(_image, region, _threshold):
+        if region == (1058, 630, 92, 49):
+            return "×1"
+        return str({1: 3, 4: 2, 7: 1}[device.index])
+
+    def event(kind, payload):
+        if kind != "state":
+            return
+        state = payload["state"]
+        if state == "gr_battle_prepare_real_battle":
+            # A scripted synthetic battle later displays a loss. Advance only
+            # scene visibility; do not alter native phase/matcher/accounting.
+            assert device.index in (2, 5)
+            device.index += 1
+        elif state == "gr_battle_observe_loss":
+            losses.append(device.index)
+            clock.ms += battle_elapsed_s * 1000
+        elif state == "gr_lock_correct" or state == "gr_ticket_spend_verified":
+            selected.append(payload["vars"]["gr_boss"])
+
+    result = engine.Runner(
+        workflow, Controller(device, sleep=clock.sleep), clock=clock,
+        params={"goryou_limit_count": 2, "goryou_limit_seconds": 7200},
+        initial_vars={"gr_phase": "navigation", "gr_nav_arrived": 1},
+        single_ocr_reader=read_single, on_event=event, max_seconds=7100,
+    ).run()
+    # The long case is deliberately not xfailed: a lifetime 3600-s no-progress
+    # cap despite completed cycles is still a real regression, even if parameter
+    # validation and the absolute timeout now admit a two-hour task.
+    assert result.status == "success", result.summary()
+    history = [state for _, state in result.history]
+    rng.randint.assert_called_once_with(1, 4)
+    assert history.count("gr_nav_returned") == history.count("gr_select_1") == 1
+    assert history.count("gr_challenge") == history.count("gr_battle_observe_loss") == 2
+    assert history.count("gr_battle_returned_false") == history.count("gr_ticket_spend_verified") == 2
+    assert history[-3:] == ["gr_count_limit", "gr_back_to_exploration", "gr_returned_to_exploration"]
+    assert losses == [3, 6] and selected == [1, 1, 1]
+    assert result.variables["gr_attempts"] == result.variables["gr_ticket_receipts"] == 2
+    assert result.variables["gr_wins"] == 0 and not result.business_ok
+    assert result.variables["gr_exit_reason"] == "count_limit"
+    assert len(device.inputs) == 6 and device.index == 8

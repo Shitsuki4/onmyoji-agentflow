@@ -133,19 +133,31 @@ class FullOcrArea(tuple):
 
 
 # OAS Full/BaseCor/merge_area contract: GPL-3.0, runhey and contributors.
-def read_full(img: np.ndarray, roi, keyword: str, score: float = .6, *, selection="source") -> tuple:
+def read_full(img: np.ndarray, roi, keyword: str, score: float = .6, *, selection="source",
+              empty_keyword=None) -> tuple:
     """Full-mode keyword area, including the audited source's filtering quirks.
 
     A missing result is (0,0,0,0). Multiple matches retain the source merge of
     min(x/y), max(width/height), rather than silently fixing it to a union.
     The per-character fallback can select partial words; callers must supply
     their own UI context before using an area to authorize input.
+
+    Empty keywords remain invalid unless empty_keyword="source" explicitly
+    opts into BaseCor.filter's all-eligible-box behavior. This policy cannot
+    be combined with a different selection and is not complete-word evidence.
+    Only for an actual empty keyword, every selected box and the result must
+    belong to the unpadded ROI; invalid geometry raises rather than returning
+    absence, including when another box could hide it in the source merge.
     """
     from .regions import checked_box
     roi = checked_box(roi, img, integral=True)
-    if (not isinstance(keyword, str) or not keyword or type(score) not in (int, float)
-            or not math.isfinite(score) or not 0 <= score <= 1):
-        raise ValueError("ocr_full needs a nonempty keyword and finite score in 0..1")
+    if empty_keyword is not None and empty_keyword != "source":
+        raise ValueError("ocr_full.empty_keyword must be source")
+    if empty_keyword is not None and selection != "source":
+        raise ValueError("ocr_full.empty_keyword requires source selection")
+    if (not isinstance(keyword, str) or (not keyword and empty_keyword != "source")
+            or type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 1):
+        raise ValueError("ocr_full needs a nonempty keyword (or explicit empty_keyword=source) and finite score in 0..1")
     if selection not in ("source", "unique_contains", "unique_equals", "first_contains"):
         raise ValueError("invalid Full OCR selection")
     x, y, width, height = roi
@@ -198,14 +210,27 @@ def read_full(img: np.ndarray, roi, keyword: str, score: float = .6, *, selectio
     areas = [(float(rows[i][0][0, 0]), float(rows[i][0][0, 1]),
               float(rows[i][0][1, 0] - rows[i][0][0, 0]),
               float(rows[i][0][2, 1] - rows[i][0][0, 1])) for i in indices]
+    source_empty = keyword == "" and empty_keyword == "source"
+    if source_empty:
+        from ..errors import WorkflowError
+        for index, selected in zip(indices, areas):
+            # Check each source XYWH before min/min/max/max can hide a bad
+            # position or nonpositive dimension behind another eligible box.
+            checked_box(selected, crop)
+            box = rows[index][0]
+            if ((box[:, 0] < 0).any() or (box[:, 0] > width).any()
+                    or (box[:, 1] < 0).any() or (box[:, 1] > height).any()):
+                raise WorkflowError("ocr_full source-empty box is outside its source ROI")
     area = (min(a[0] for a in areas) + x, min(a[1] for a in areas) + y,
             max(a[2] for a in areas), max(a[3] for a in areas))
     checked_box(area, img)
+    if source_empty:
+        checked_box((area[0] - x, area[1] - y, area[2], area[3]), crop)
     if selection != "source":
         ax, ay, aw, ah = area
         if ax < x or ay < y or ax + aw > x + width or ay + ah > y + height:
             return FullOcrArea((0, 0, 0, 0), keyword_complete=False)
-    return FullOcrArea(area, keyword_complete=any(keyword in word for word in strings))
+    return FullOcrArea(area, keyword_complete=bool(keyword) and any(keyword in word for word in strings))
 
 
 def read_text(img: np.ndarray, roi=None) -> str:

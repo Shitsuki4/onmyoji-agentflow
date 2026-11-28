@@ -367,19 +367,24 @@ def validate_condition(c, resources: dict, variables: set, where: str):
         variable_key = text_key + "_var"
         allowed = {"region", text_key, variable_key, "score"}
         if key == "ocr_full":
-            allowed.update({"box_equals", "evidence", "selection"})
+            allowed.update({"box_equals", "evidence", "selection", "empty_keyword"})
         if not isinstance(v, dict) or set(v) - allowed:
             raise WorkflowError(f"{where}: {key} 需要 region/{text_key}/可选 score")
         region, expected, score = v.get("region"), v.get(text_key), v.get("score", .6)
         if (not isinstance(region, list) or len(region) != 4 or any(type(n) is not int for n in region)
                 or min(region[:2]) < 0 or min(region[2:]) <= 0):
             raise WorkflowError(f"{where}: {key}.region 必须是有效整数 xywh")
+        if "empty_keyword" in v:
+            if v["empty_keyword"] != "source":
+                raise WorkflowError(f"{where}: ocr_full.empty_keyword 只能是 source")
+            if "selection" in v or "evidence" in v:
+                raise WorkflowError(f"{where}: ocr_full.empty_keyword 不能与 selection/evidence 合用")
         if (text_key in v) == (variable_key in v):
             raise WorkflowError(f"{where}: {key} 必须恰好指定 {text_key} 或 {variable_key}")
         if variable_key in v:
             if not isinstance(v[variable_key], str) or v[variable_key] not in variables:
                 raise WorkflowError(f"{where}: {key}.{variable_key} 必须引用已声明变量或参数")
-        elif not isinstance(expected, str) or not expected:
+        elif not isinstance(expected, str) or (not expected and v.get("empty_keyword") != "source"):
             raise WorkflowError(f"{where}: {key}.{text_key} 必须是非空文字")
         if type(score) not in (int, float) or not math.isfinite(score) or not 0 <= score <= 1:
             raise WorkflowError(f"{where}: {key}.score 必须在 0–1 内")

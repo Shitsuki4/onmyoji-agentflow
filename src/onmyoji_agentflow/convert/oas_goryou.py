@@ -27,6 +27,23 @@ PINS = {
 }
 BOSSES = ("暗神龙", "暗白蔵主", "暗黑豹", "暗孔雀")
 BOSS_TAB_TOP = (108, 264, 422, 578)
+MAX_LIMIT_SECONDS = 24 * 60 * 60 - 1  # Original datetime.time, lowered to whole seconds.
+CHALLENGE_CONFIRM_SECONDS = 8
+TICKET_RECEIPT_SECONDS = 12
+TIME_SOURCE = "tasks/Component/config_base.py"
+# Static, reviewed owner nodes, not a fingerprint derived from changing converter files.
+TIME_OWNER_NODES = {
+    "time_validator": """def time_validator(v: Any) -> time:
+    if isinstance(v, str):
+        return time.fromisoformat(v)
+    return v
+""",
+    "Time": """Time = Annotated[time,
+    BeforeValidator(time_validator),
+    PlainSerializer(lambda v: v.strftime('%H:%M:%S'), return_type=str),
+    WithJsonSchema({'type': 'time'})]
+""",
+}
 SKIN_TASK = "Component_CostumeShikigami"
 SKIN_SOURCE = "tasks/Component/CostumeShikigami/assets.py"
 SKIN_PINS = {
@@ -73,6 +90,26 @@ def goryou_selected_tab(index):
     return {"all": [tabs[index - 1], {"not": {"any": tabs[:index - 1] + tabs[index:]}}]}
 
 
+def _time_owner_fingerprints(source_root):
+    """Check the Time domain statically; never import the upstream module."""
+    tree = ast.parse((source_root / TIME_SOURCE).read_text(encoding="utf-8-sig"))
+    if not any(isinstance(node, ast.ImportFrom) and node.module == "datetime"
+               and any(alias.name == "time" and alias.asname is None for alias in node.names)
+               for node in tree.body):
+        raise ValueError("GoryouRealm Time owner must bind datetime.time")
+    fingerprints = {}
+    for name, reviewed in TIME_OWNER_NODES.items():
+        nodes = [node for node in tree.body
+                 if (isinstance(node, ast.FunctionDef) and node.name == name)
+                 or (isinstance(node, ast.Assign) and any(
+                     isinstance(target, ast.Name) and target.id == name for target in node.targets))]
+        expected = ast.dump(ast.parse(reviewed).body[0], include_attributes=False)
+        if len(nodes) != 1 or ast.dump(nodes[0], include_attributes=False) != expected:
+            raise ValueError(f"GoryouRealm Time owner fingerprint mismatch: {TIME_SOURCE}:{name}")
+        fingerprints[name] = hashlib.sha256(expected.encode("utf-8")).hexdigest()
+    return fingerprints
+
+
 def compile_goryou_candidate(source_root, resource_dir, *, calibrations=None, shikigami_costume=0,
                              screen_boss_selection=False):
     """Build an isolated candidate with typed stop and business evidence."""
@@ -82,6 +119,7 @@ def compile_goryou_candidate(source_root, resource_dir, *, calibrations=None, sh
         if hashlib.sha256(text.encode("utf-8")).hexdigest() != expected:
             raise ValueError(f"GoryouRealm source fingerprint mismatch: {relative}")
 
+    time_owner_fingerprints = _time_owner_fingerprints(source_root)
     costumes, costume_document = _shikigami_assets(source_root, resource_dir, shikigami_costume)
     navigation = compile_navigation_family(source_root, resource_dir, prefix="gr_nav",
                                            destination="page_goryou_realm", battle_config="default",
@@ -101,7 +139,7 @@ def compile_goryou_candidate(source_root, resource_dir, *, calibrations=None, sh
     raw["params"].update({
         "goryou_class": {"default": "随机", "choices": ["随机", *BOSSES]},
         "goryou_limit_count": {"default": 30, "min": 0},
-        "goryou_limit_seconds": {"default": 1800, "min": 0, "max": 3600},
+        "goryou_limit_seconds": {"default": 1800, "min": 0, "max": MAX_LIMIT_SECONDS},
         "goryou_switch_soul_enabled": {"default": False},
         "goryou_soul_group": {"default": 0, "min": 0, "max": 7},
         "goryou_soul_team": {"default": 0, "min": 0, "max": 4},
@@ -115,7 +153,14 @@ def compile_goryou_candidate(source_root, resource_dir, *, calibrations=None, sh
                        gr_challenge_since=-1, gr_settled_since=-1, gr_wins=0, gr_attempts=0, gr_exit_reason="")
     raw["resources"] = sorted(set(raw["resources"] + body["resources"] + [
         "upstream/oas/GoryouRealm.yaml", "upstream/oas/Component_SwitchSoul.yaml"]))
-    raw["limits"]["timeout_s"] = 3700
+    # The source tests its soft deadline only between battles. Allow the last
+    # challenge/battle/receipt and the existing no-progress-bounded return to
+    # finish, without replacing any unknown/stuck/no-progress watchdog.
+    battle_budget_s = body["limits"]["timeout_s"]  # GeneralBattle currently 3600 s.
+    return_budget_s = raw["limits"]["no_progress_timeout_s"]  # Currently 3600 s.
+    cleanup_slack_s = (CHALLENGE_CONFIRM_SECONDS + battle_budget_s
+                       + TICKET_RECEIPT_SECONDS + return_budget_s)
+    raw["limits"]["timeout_s"] = MAX_LIMIT_SECONDS + cleanup_slack_s
 
     def expr(value):
         return {"expr": value}
@@ -210,7 +255,7 @@ def compile_goryou_candidate(source_root, resource_dir, *, calibrations=None, sh
        expr("gr_live_tickets == gr_tickets and gr_tickets > 0"), fire)
     state("challenge_unverified", "ticket_result", [{"fail": "御灵挑战前的首领、阵容或一张券报价无法核对"}], fire)
     state("challenge_unconfirmed", "enter_battle", [{"fail": "御灵挑战后未在八秒内离开挑战页"}],
-          fire, expr("elapsed_ms - gr_challenge_since >= 8000"))
+          fire, expr(f"elapsed_ms - gr_challenge_since >= {CHALLENGE_CONFIRM_SECONDS * 1000}"))
     # GeneralBattle's source keeps per-target interval clocks across this
     # task's battles. Per-battle state is reset at each challenge.
     persistent = set(contract["composition"]["interval_vars"])
@@ -229,8 +274,11 @@ def compile_goryou_candidate(source_root, resource_dir, *, calibrations=None, sh
     state("ticket_spend_verified", "settled", [{"inc": "gr_ticket_receipts"}, goto("cycle")],
           fire, chosen_boss, {**ticket_ocr, "var": "gr_post_tickets"},
           expr("gr_live_tickets - gr_post_tickets == 1"))
+    # Only a native battle return followed by its one-ticket readback completes
+    # a task cycle. Dispatch, observation, and unverified attempts are not progress.
+    raw["states"][-1]["progress"] = True
     state("ticket_spend_unverified", "settled", [{"fail": "御灵结算后无法核对一张券扣减"}],
-          expr("elapsed_ms - gr_settled_since >= 12000"))
+          expr(f"elapsed_ms - gr_settled_since >= {TICKET_RECEIPT_SECONDS * 1000}"))
     state("completed_with_victory", "exit", [{"stop": {
           "reason": "御灵已核对胜场、挑战券扣减及返回探索",
           "result": "completed", "verified": True, "oas_schedule": "GoryouRealm",
@@ -247,6 +295,29 @@ def compile_goryou_candidate(source_root, resource_dir, *, calibrations=None, sh
                    {"id": "goryou_owner", "requirement": "verify constructor/MRO and final costume asset bindings"}]
     raw["oas_goryou_contract"] = {"source": ENTRY, "source_pins": {
                                        **PINS, **SCHEDULE_PINS, **(SKIN_PINS if costumes else {})},
+                                   "time_domain": {
+                                       "owner": TIME_SOURCE,
+                                       "owner_ast_sha256": time_owner_fingerprints,
+                                       "fingerprint_format": "sha256 of ast.dump(node, include_attributes=False), UTF-8",
+                                       "owner_binding": "datetime.time; reviewed Time alias and time_validator",
+                                       "unit": "integer_seconds", "min": 0,
+                                       "max": MAX_LIMIT_SECONDS, "default": 1800,
+                                       "soft_exit_predicate": "elapsed_ms >= goryou_limit_seconds * 1000",
+                                   },
+                                   "duration_budget": {
+                                       "max_task_seconds": MAX_LIMIT_SECONDS,
+                                       "challenge_confirm_seconds": CHALLENGE_CONFIRM_SECONDS,
+                                       "battle_seconds": battle_budget_s,
+                                       "battle_budget_owner": "GeneralBattle fragment limits.timeout_s",
+                                       "ticket_receipt_seconds": TICKET_RECEIPT_SECONDS,
+                                       "return_seconds": return_budget_s,
+                                       "return_budget_owner": "navigation workflow limits.no_progress_timeout_s",
+                                       "cleanup_slack_seconds": cleanup_slack_s,
+                                       "absolute_timeout_seconds": raw["limits"]["timeout_s"],
+                                       "cycle_progress_state": "gr_ticket_spend_verified",
+                                       "watchdogs_unchanged": {key: raw["limits"][key] for key in (
+                                           "unknown_timeout_s", "stuck_timeout_s", "no_progress_timeout_s")},
+                                   },
                                    "incidental_battle_config": "Config.__getattr__ returns None; use fresh defaults",
                                    "task_battle_config": "use goryou_realm.general_battle_config",
                                    "switch_soul_config": "switch_group_team pair exposed as integer goryou_soul_group and goryou_soul_team",

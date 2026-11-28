@@ -326,13 +326,16 @@ class Runner:
             from ..vision.ocr import FullOcrArea, read_full
             from ..vision.regions import checked_box
             spec = cond["ocr_full"]
-            keyword = self._literal_ocr_keyword(spec, "keyword")
+            keyword = self._literal_ocr_keyword(spec, "keyword", allow_empty=spec.get("empty_keyword") == "source")
             if self._text_frame is not img:
                 self._text_cache.clear()
                 self._text_frame = img
             region, score = tuple(spec["region"]), spec.get("score", .6)
-            selection = {key: spec[key] for key in ("selection",) if key in spec}
-            key = ("full_area", region, keyword, score, spec.get("selection"))
+            source_empty = keyword == "" and spec.get("empty_keyword") == "source"
+            if source_empty:
+                checked_box(region, img, integral=True)
+            selection = {key: spec[key] for key in ("selection", "empty_keyword") if key in spec}
+            key = ("full_area", region, keyword, score, spec.get("selection"), spec.get("empty_keyword"))
             if key not in self._text_cache:
                 area = (self.full_ocr_reader or read_full)(img, region, keyword, score, **selection)
                 # The source's all-zero result is absence, not a usable anchor.
@@ -341,6 +344,13 @@ class Runner:
                     raise WorkflowError("ocr_full reader must return a finite xywh box")
                 if tuple(area) != (0, 0, 0, 0):
                     checked_box(area, img)
+                    if source_empty:
+                        x, y, width, height = region
+                        ax, ay, aw, ah = area
+                        if ax < x or ay < y or ax + aw > x + width or ay + ah > y + height:
+                            # Reader overrides must honor the same ROI owner;
+                            # do not turn invalid geometry into negatable absence.
+                            raise WorkflowError("ocr_full source-empty area is outside its source ROI")
                 self._text_cache[key] = area if isinstance(area, FullOcrArea) else tuple(area)
             area = self._text_cache[key]
             if area == (0, 0, 0, 0) or ("box_equals" in spec and area != tuple(spec["box_equals"])):
@@ -536,11 +546,11 @@ class Runner:
             raise WorkflowError("ocr_single reader must return a whole-line string")
         return text
 
-    def _literal_ocr_keyword(self, spec, key):
+    def _literal_ocr_keyword(self, spec, key, *, allow_empty=False):
         value = self._env().get(spec[key + "_var"]) if key + "_var" in spec else spec[key]
-        if not isinstance(value, str) or not value:
-            # Empty Full keywords match every upstream box. That is an explicit
-            # caller obligation, not negative evidence or permission to click.
+        if not isinstance(value, str) or (not value and not allow_empty):
+            # Only Full's explicit source-empty policy may consume an empty
+            # string. Single and unopted Full bindings still fail, even in not.
             raise WorkflowError("OCR literal keyword must be a nonempty string")
         return value
 
