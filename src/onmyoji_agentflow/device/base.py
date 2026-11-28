@@ -45,6 +45,11 @@ class Device(ABC):
     @abstractmethod
     def swipe(self, p1: tuple[int, int], p2: tuple[int, int], duration_ms: int = 400) -> None: ...
 
+    def assttyys_swipe(self, p1: tuple[int, int], p2: tuple[int, int], duration_ms: int) -> None:
+        """Send a duration-preserving ordinary swipe; backends must explicitly opt in."""
+        validate_press_ms(duration_ms)
+        raise NotImplementedError("backend has no duration-preserving assttyys swipe")
+
     def back(self) -> None:
         raise NotImplementedError
 
@@ -141,7 +146,10 @@ class Controller:
         self.ops.append({"op": "swipe", "from": list(p1), "to": list(p2), "duration_ms": dur,
                          "observe": self.observe})
         if not self.observe:
-            self.device.swipe(self.to_device(*p1), self.to_device(*p2), dur)
+            if self.hcfg.style == "assttyys":
+                self.device.assttyys_swipe(self.to_device(*p1), self.to_device(*p2), dur)
+            else:
+                self.device.swipe(self.to_device(*p1), self.to_device(*p2), dur)
         self.sleep(after_delay_ms(self.hcfg, delay_ms) / 1000)
         return p1, p2
 

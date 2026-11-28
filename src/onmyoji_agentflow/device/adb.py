@@ -125,6 +125,11 @@ class AdbDevice(Device):
     def swipe(self, p1, p2, duration_ms: int = 400) -> None:
         self._run(["shell", "input", "swipe", *p1, *p2, int(duration_ms)])
 
+    def assttyys_swipe(self, p1, p2, duration_ms: int) -> None:
+        validate_press_ms(duration_ms)
+        # The ordinary MyAutomator Shell branch is a straight input swipe.
+        self.swipe(p1, p2, duration_ms)
+
     def back(self) -> None:
         self._run(["shell", "input", "keyevent", "4"])
 
