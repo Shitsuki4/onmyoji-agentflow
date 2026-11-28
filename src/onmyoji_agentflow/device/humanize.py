@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ._oas.utils import random_rectangle_point
 
@@ -82,10 +82,42 @@ def get_region_bias_rnd2(region: Rect, bias: tuple[float, float], influence: flo
 @dataclass
 class HumanizeConfig:
     style: str = "oas"           # "oas" or "assttyys"
-    device_id: str = "default"   # assttyys bias seed (assttyys uses the Android id)
+    device_id: str = field(default="default", repr=False)  # legacy fallback, not a verified source id
     base_sleep_ms: int = 0        # assttyys afterClickDelay
     random_sleep_ms: int = 200    # assttyys afterClickDelayRandom (default 200 in assttyys)
     swipe_duration_ms: tuple[int, int] = (300, 600)
+    assttyys_seed: str | None = field(default=None, repr=False)
+    assttyys_seed_source: str | None = field(default=None, repr=False)
+    assttyys_seed_provenance: str | None = field(default=None, repr=False)
+    assttyys_seed_strict: bool = field(default=False, repr=False)
+
+
+def resolve_assttyys_seed(cfg: HumanizeConfig) -> tuple[str, str]:
+    """Return the unchanged seed and an unverified, allowlisted source label."""
+    if type(cfg.assttyys_seed_strict) is not bool:
+        raise ValueError("assttyys seed strict flag must be boolean")
+    seed = cfg.assttyys_seed
+    source = cfg.assttyys_seed_source
+    provenance = cfg.assttyys_seed_provenance
+    if seed is None:
+        if source is not None or provenance is not None:
+            raise ValueError("assttyys seed metadata requires an explicit seed")
+        if cfg.assttyys_seed_strict:
+            raise ValueError("strict assttyys requires a user-provided source_android_id seed")
+        if type(cfg.device_id) is not str or not cfg.device_id.strip():
+            raise ValueError("legacy assttyys device_id must be a nonempty string")
+        return cfg.device_id, "unknown"
+    if type(seed) is not str or not seed.strip():
+        raise ValueError("assttyys seed must be a nonempty string")
+    if type(source) is not str or source not in ("source_android_id", "custom"):
+        raise ValueError("assttyys seed source must be source_android_id or custom")
+    if provenance is not None and (type(provenance) is not str or not provenance.strip()):
+        raise ValueError("assttyys seed provenance must be a nonempty string")
+    if source == "source_android_id" and provenance is None:
+        raise ValueError("source_android_id requires user-provided provenance")
+    if cfg.assttyys_seed_strict and source != "source_android_id":
+        raise ValueError("strict assttyys requires a user-provided source_android_id seed")
+    return seed, source
 
 
 def normalize_rect(rect) -> Rect:
@@ -103,7 +135,8 @@ def pick_point(rect, cfg: HumanizeConfig) -> tuple[int, int]:
     if x1 == x2 and y1 == y2:
         return x1, y1
     if cfg.style == "assttyys":
-        bias = (str_hash_to_num(cfg.device_id, x1, x2), str_hash_to_num(cfg.device_id, y1, y2))
+        seed, _ = resolve_assttyys_seed(cfg)
+        bias = (str_hash_to_num(seed, x1, x2), str_hash_to_num(seed, y1, y2))
         x, y = get_region_bias_rnd2((x1, y1, x2, y2), bias, 1)
         return int(x), int(y)
     # OAS: random_rectangle_point takes (upper_left_x, upper_left_y, bottom_right_x, bottom_right_y)
@@ -123,7 +156,8 @@ def after_delay_ms(cfg: HumanizeConfig, delay_ms: int) -> int:
     lo = delay_ms + cfg.base_sleep_ms
     hi = lo + cfg.random_sleep_ms
     if cfg.style == "assttyys":
-        return int(get_normal_random((lo, hi), str_hash_to_num(cfg.device_id, lo, hi)))
+        seed, _ = resolve_assttyys_seed(cfg)
+        return int(get_normal_random((lo, hi), str_hash_to_num(seed, lo, hi)))
     return int(random.uniform(lo, hi))
 
 

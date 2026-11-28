@@ -66,7 +66,11 @@ class App:
         inst = self.cfg.instance(instance)
         hcfg = HumanizeConfig(style=h.get("style", "oas"), device_id=str(inst.get("serial") or inst.get("mumu_id")),
                               base_sleep_ms=int(h.get("base_sleep_ms", 0)),
-                              random_sleep_ms=int(h.get("random_sleep_ms", 200)))
+                              random_sleep_ms=int(h.get("random_sleep_ms", 200)),
+                              assttyys_seed=inst.get("assttyys_seed"),
+                              assttyys_seed_source=inst.get("assttyys_seed_source"),
+                              assttyys_seed_provenance=inst.get("assttyys_seed_provenance"),
+                              assttyys_seed_strict=inst.get("assttyys_seed_strict", False))
         return Controller(self.device(instance), hcfg, observe=observe)
 
     def workflows(self) -> list[str]:

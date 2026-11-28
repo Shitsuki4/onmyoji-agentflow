@@ -12,7 +12,8 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 from ..log import logger
-from .humanize import HumanizeConfig, after_delay_ms, pick_point, press_ms, swipe_points
+from .humanize import (HumanizeConfig, after_delay_ms, pick_point, press_ms, resolve_assttyys_seed,
+                       swipe_points)
 
 DEV_W, DEV_H = 1280, 720
 
@@ -123,7 +124,21 @@ class Controller:
             return int(x), int(y)
         return round(x * w / DEV_W), round(y * h / DEV_H)
 
+    def _check_assttyys_seed(self) -> None:
+        if self.hcfg.style != "assttyys":
+            return
+        _, source = resolve_assttyys_seed(self.hcfg)
+        key = f"assttyys_seed:{source}"
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        if source == "unknown":
+            logger.warning("assttyys seed source=unknown; legacy device_id/serial fallback; not authenticated")
+        else:
+            logger.info("assttyys seed source=%s; user supplied, not authenticated", source)
+
     def click(self, rect, delay_ms: int = 500, press_hint: int | None = None) -> tuple[int, int]:
+        self._check_assttyys_seed()
         x, y = pick_point(rect, self.hcfg)
         pm = press_ms(self.hcfg, press_hint)
         self.ops.append({"op": "click", "rect": list(rect[:4]), "point": [x, y], "press_ms": pm,
@@ -139,6 +154,7 @@ class Controller:
         return x, y
 
     def swipe(self, start_rect, end_rect, delay_ms: int = 500, duration_ms: tuple[int, int] | None = None):
+        self._check_assttyys_seed()
         cfg = self.hcfg
         if duration_ms:
             cfg = HumanizeConfig(**{**cfg.__dict__, "swipe_duration_ms": tuple(duration_ms)})
@@ -154,6 +170,7 @@ class Controller:
         return p1, p2
 
     def back(self, delay_ms: int = 800):
+        self._check_assttyys_seed()
         self.ops.append({"op": "back", "observe": self.observe})
         if not self.observe:
             self.device.back()
