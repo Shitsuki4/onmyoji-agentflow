@@ -11,7 +11,7 @@ import numpy as np
 
 from ..errors import DeviceError
 from .adb import AdbDevice
-from .base import Device
+from .base import Device, validate_press_ms
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +43,30 @@ class NemuDevice(Device):
         else:
             # OAS click_nemu_ipc: down, 50-110 ms, tiny jitter, up
             self.ipc.click_nemu_ipc(x, y)
+
+    def assttyys_press(self, x: int, y: int, press_ms: int) -> None:
+        press_ms = validate_press_ms(press_ms)
+        if self._touch_adb():
+            return self.adb.assttyys_press(x, y, press_ms)
+        ipc = self.ipc
+        primitive = ipc.nemu_ipc
+        input_error = None
+        try:
+            primitive.down(x, y)
+            ipc.sleep(press_ms / 1000)
+        except BaseException as error:
+            input_error = error
+            raise
+        finally:
+            # A failed down may already have dispatched; always attempt release.
+            try:
+                primitive.up()
+            except BaseException as release_error:
+                if input_error is not None:
+                    raise input_error from release_error
+                raise
+        # Preserve long_click_nemu_ipc's pause after a successful release.
+        ipc.sleep(0.050)
 
     def swipe(self, p1, p2, duration_ms: int = 400) -> None:
         if self._touch_adb():

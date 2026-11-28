@@ -17,6 +17,13 @@ from .humanize import HumanizeConfig, after_delay_ms, pick_point, press_ms, swip
 DEV_W, DEV_H = 1280, 720
 
 
+def validate_press_ms(press_ms: int) -> int:
+    """Validate a backend press duration without coercing or silently truncating it."""
+    if type(press_ms) is not int or press_ms <= 0:
+        raise ValueError("press_ms must be a positive finite integer")
+    return press_ms
+
+
 class Device(ABC):
     """Low level device. Subclasses implement raw input at exact coordinates."""
 
@@ -29,6 +36,11 @@ class Device(ABC):
 
     @abstractmethod
     def tap(self, x: int, y: int, press_ms: int = 40) -> None: ...
+
+    def assttyys_press(self, x: int, y: int, press_ms: int) -> None:
+        """Send one duration-preserving assttyys press; real backends must opt in."""
+        validate_press_ms(press_ms)
+        raise NotImplementedError("backend has no duration-preserving assttyys press")
 
     @abstractmethod
     def swipe(self, p1: tuple[int, int], p2: tuple[int, int], duration_ms: int = 400) -> None: ...
@@ -112,7 +124,12 @@ class Controller:
         self.ops.append({"op": "click", "rect": list(rect[:4]), "point": [x, y], "press_ms": pm,
                          "observe": self.observe})
         if not self.observe:
-            self.device.tap(*self.to_device(x, y), pm)
+            tx, ty = self.to_device(x, y)
+            if self.hcfg.style == "assttyys":
+                self.device.assttyys_press(tx, ty, pm)
+            else:
+                # Preserve the existing OAS tap path and its backend semantics.
+                self.device.tap(tx, ty, pm)
         self.sleep(after_delay_ms(self.hcfg, delay_ms) / 1000)
         return x, y
 
