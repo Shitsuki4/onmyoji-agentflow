@@ -1255,9 +1255,60 @@ def _open_buff(b):
               b.actions(index), counts=[_count(50)])
 
 
+_SOURCE_SHELL_CALLS = {
+    (14, "swipe_快"): (200, [200, 400]),
+    (14, "swipe_中"): (200, [500, 700]),
+    (14, "swipe_慢"): (200, [800, 1200]),
+    (600, "narrow_scroll_shrine"): (1000, [1200, 1500]),
+}
+
+
+def _validate_source_tap_type(value):
+    if value is not None and (type(value) is not int or value != 2):
+        raise UnsupportedHandler("source_tap_type must be None or explicitly selected integer 2 Shell")
+
+
+def _source_shell_context(model):
+    fid, proof = model["id"], model.get("proof", {})
+    pins = {SOURCE_PINS[fid]}
+    if fid == 14:
+        pins.add(_EXPLORATION_LF_PIN)
+    expected = {case for owner, case in _SOURCE_SHELL_CALLS if owner == fid}
+    lowerings = proof.get("source_native_lowerings", {})
+    if (proof.get("scope") != "pinned-team-family-partial"
+            or proof.get("source_path") != SOURCE_FILES[fid]
+            or proof.get("source_sha256") not in pins
+            or proof.get("helper_pins") != HELPER_PINS
+            or type(lowerings) is not dict or not expected <= lowerings.keys()):
+        raise UnsupportedHandler("explicit Bezier-Shell binding requires the reviewed source/helper context")
+
+
+def _bind_source_shell(model, case, native, common):
+    from ..source_swipe import resolve_bezier_shell, validate_source_rect
+
+    _source_shell_context(model)
+    base, duration = _SOURCE_SHELL_CALLS[model["id"], case]
+    if (set(native) - {"swipe", "duration_ms", "delay", "recheck"}
+            or native.get("duration_ms") != duration or native.get("delay") != base
+            or type(native.get("swipe")) is not dict or set(native["swipe"]) != {"from", "to"}
+            or any(key not in common for key in ("afterClickDelayBase", "afterClickDelayRandom"))):
+        raise UnsupportedHandler("reviewed Bezier-Shell native intent or owning common context changed")
+    source = {"helper": "regionBezierSwipe", "tap_type": 2, "base_sleep_ms": base,
+              "common_base_sleep_ms": common["afterClickDelayBase"],
+              "common_random_sleep_ms": common["afterClickDelayRandom"]}
+    try:
+        resolve_bezier_shell(source, native["duration_ms"])
+        validate_source_rect(native["swipe"]["from"])
+        validate_source_rect(native["swipe"]["to"])
+    except ValueError as error:
+        raise UnsupportedHandler(str(error)) from None
+    native["assttyys_source"] = source
+    return native
+
+
 def team_workflow(name, definitions, *, scheme=None, config_overrides=None,
                   common_overrides=None, shared_defaults=None,
-                  supported_primitives=("handler_control",), supported_builtins=("elapsed_ms",)):
+                  supported_primitives=("handler_control",), supported_builtins=("elapsed_ms",), source_tap_type=None):
     """Return self-contained guarded native phase YAML, always complete=False.
 
     Accepts team/core packets and ordinary handler models. Config override order
@@ -1265,8 +1316,13 @@ def team_workflow(name, definitions, *, scheme=None, config_overrides=None,
     never merged into scheme config. This wrapper lowers bounded phases and
     native swipe timing in the audited families.
     """
+    _validate_source_tap_type(source_tap_type)
     models = [copy.deepcopy(d.get("handler", d)) for d in definitions]
     active_ids = (scheme or {}).get("list", [model["id"] for model in models])
+    if source_tap_type is not None:
+        for model in models:
+            if model["id"] in (14, 600) and model["id"] in active_ids:
+                _source_shell_context(model)
     for model in models:
         if model["id"] == 602 and model.get("proof", {}).get("source_path") == SOURCE_FILES[602]:
             model["vars"]["dojo602_scheme_has_519"] = 519 in active_ids
@@ -1352,11 +1408,16 @@ def team_workflow(name, definitions, *, scheme=None, config_overrides=None,
         next_index = 0
         for spec in lowerings:
             native = copy.deepcopy(spec["native_intent"])
+            source_shell = source_tap_type is not None and (model["id"], case) in _SOURCE_SHELL_CALLS
+            if source_shell:
+                native = _bind_source_shell(model, case, native, result["program"]["common_config"])
             for index in range(next_index, len(state["do"])):
                 action = state["do"][index]
                 if str(action.get("fail", "")).startswith(spec["gate_prefix"]):
                     next_index = index + 1
-                    if base <= native["delay"]:
+                    if source_shell:
+                        state["do"][index] = native
+                    elif base <= native["delay"]:
                         native["delay"] -= base
                         state["do"][index] = native
                     break

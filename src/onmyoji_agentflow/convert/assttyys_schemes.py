@@ -20,6 +20,9 @@ from ..yamlio import load_yaml
 _SCHEME_PATH = "src/common/schemeList.ts"
 _SCHEME_PIN = "1edf03c377d01e3d7272d7a2f11be9d98706551f80209e0ca1c2f6d4cbdfe8f8"
 _CATALOG_PIN = "96e2f2e71d851f0cb42b8738bc7084c056950d20ed5a56186d713ee5285487b5"
+# Full reviewed Shell backend; opt-in only, separate from legacy HELPER_PINS.
+_SOURCE_SHELL_BACKEND_PATH = "src/system/MyAutomator.ts"
+_SOURCE_SHELL_BACKEND_PIN = "e4b5e1ff7ff3d4ad5bb6d0b1f7cfec68c73b89ab52bceb90c58b112e5a94089f"
 _LOCAL_TERMINAL_TARGETS = {"__返回上个方案__", "__停止脚本__"}
 _LOCAL_RERUN_TARGETS = _LOCAL_TERMINAL_TARGETS | {"__不做动作__"}
 _LOCAL_NOTIFICATION_EFFECTS = frozenset({"source_push", "source_toast", "source_stop", "sleep"})
@@ -205,15 +208,18 @@ def _source_reruns(packet, catalog, label, *, local_notifications, local_targets
 
 def compile_assttyys_scheme(stage_root, title, *, device_hash31=None,
                             config_overrides=None, common_overrides=None, local_notifications=False,
-                            close_apps=None):
+                            close_apps=None, source_tap_type=None):
     """Return a guarded candidate and its remaining source obligations.
 
     Unknown components, mismatching catalogs and unbound targets raise an
     explicit error. The result is based on the supplied inert text, gated by
     pinned sources. ``close_apps`` binds the source package list and mode for
     a local notification profile. An empty list represents no associated apps.
+    Explicit ``source_tap_type=2`` additionally verifies the full Shell backend
+    here, before lowering; standalone team_workflow does not read that source.
     This entry point does not submit approval proposals.
     """
+    team_handlers._validate_source_tap_type(source_tap_type)
     if close_apps is not None:
         if (not local_notifications or not isinstance(close_apps, dict) or set(close_apps) != {"packages", "mode"}
                 or close_apps["mode"] not in ("shell", "android api") or not isinstance(close_apps["packages"], list)
@@ -242,6 +248,9 @@ def compile_assttyys_scheme(stage_root, title, *, device_hash31=None,
         if not any(hashlib.sha256(data).hexdigest() == pin for data in (raw, normalized)):
             raise UnsupportedHandler(f"snapshot fingerprint mismatch: {relative}")
         return normalized.decode("utf-8")
+
+    if source_tap_type == 2:
+        verified_text(_SOURCE_SHELL_BACKEND_PATH, _SOURCE_SHELL_BACKEND_PIN)
 
     verified_text(_SCHEME_PATH, _SCHEME_PIN)
     if local_notifications:
@@ -389,7 +398,8 @@ def compile_assttyys_scheme(stage_root, title, *, device_hash31=None,
                     actual[key] = float(value) if "." in value else int(value)
         result = team_handlers.team_workflow(
             entry["workflow"], models, scheme=scheme, config_overrides=overrides, common_overrides=common_overrides,
-            supported_primitives=("handler_control", "scheme_transition"))
+            supported_primitives=("handler_control", "scheme_transition"),
+            **({"source_tap_type": source_tap_type} if source_tap_type is not None else {}))
         if close_apps and close_apps["packages"]:
             result["workflow"]["vars"][_CLOSE_APP_ATTEMPT] = 0
         if retreat_bound:

@@ -963,6 +963,8 @@ class Runner:
             v = action["swipe"]
             if isinstance(v, str):
                 v = self.wf.resources[v]
+            source_kwargs = ({"assttyys_source": action["assttyys_source"]}
+                             if "assttyys_source" in action else {})
             if "from_found" in v:
                 start_rect = None
 
@@ -979,8 +981,9 @@ class Runner:
                             raise RunFailure("recognition", "滑动区域越过当前画面，未发送输入", st["id"])
 
                 return self._input(st, action, lambda: self.ctl.swipe(start_rect, v["to"], delay,
-                    action.get("duration_ms")), prepare=prepare_swipe)
-            return self._input(st, action, lambda: self.ctl.swipe(v["from"], v["to"], delay, action.get("duration_ms")))
+                    action.get("duration_ms"), **source_kwargs), prepare=prepare_swipe)
+            return self._input(st, action, lambda: self.ctl.swipe(v["from"], v["to"], delay,
+                action.get("duration_ms"), **source_kwargs))
         elif "back" in action:
             return self._input(st, action, lambda: self.ctl.back(delay))
         elif "start_app" in action:
