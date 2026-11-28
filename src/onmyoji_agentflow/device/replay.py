@@ -55,6 +55,11 @@ class ReplayDevice(Device):
         if self.advance_on_input:
             self._advance()
 
+    def assttyys_swipe(self, p1, p2, duration_ms: int) -> None:
+        validate_press_ms(duration_ms)
+        # Keep the legacy tuple; Controller.ops retains the requested duration.
+        self.swipe(p1, p2, duration_ms)
+
     def back(self):
         self.inputs.append(("back",))
         if self.advance_on_input:

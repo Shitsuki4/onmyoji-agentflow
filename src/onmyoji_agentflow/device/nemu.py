@@ -74,6 +74,13 @@ class NemuDevice(Device):
         # OAS swipe_nemu_ipc: bezier path from insert_swipe streamed point by point
         self.ipc.swipe_nemu_ipc(p1, p2)
 
+    def assttyys_swipe(self, p1, p2, duration_ms: int) -> None:
+        validate_press_ms(duration_ms)
+        if self.adb is None:
+            raise NotImplementedError("duration-preserving assttyys swipe requires a bound ADB backend")
+        # Explicit Shell path, independent of OAS touch; never try IPC first.
+        return self.adb.assttyys_swipe(p1, p2, duration_ms)
+
     def back(self) -> None:
         if self.adb is None:
             raise NotImplementedError("back requires adb")
