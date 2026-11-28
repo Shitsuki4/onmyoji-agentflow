@@ -19,7 +19,7 @@ import numpy as np
 
 from ..errors import DeviceError
 from ..log import logger
-from .base import Device
+from .base import Device, validate_press_ms
 
 ONMYOJI_PACKAGE = "com.netease.onmyoji"
 ONMYOJI_PACKAGE_PATTERN = r"com\.netease\.onmyoji(?:\.[A-Za-z_]\w*)*"
@@ -117,6 +117,10 @@ class AdbDevice(Device):
             self._run(["shell", "input", "tap", x, y])
         if time.time() - start <= 0.05:
             time.sleep(0.05)
+
+    def assttyys_press(self, x: int, y: int, press_ms: int) -> None:
+        press_ms = validate_press_ms(press_ms)
+        self._run(["shell", "input", "swipe", x, y, x, y, press_ms])
 
     def swipe(self, p1, p2, duration_ms: int = 400) -> None:
         self._run(["shell", "input", "swipe", *p1, *p2, int(duration_ms)])

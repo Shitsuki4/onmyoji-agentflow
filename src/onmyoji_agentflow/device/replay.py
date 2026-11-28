@@ -6,7 +6,7 @@ import os
 import cv2
 import numpy as np
 
-from .base import Device
+from .base import Device, validate_press_ms
 
 
 class ReplayDevice(Device):
@@ -44,6 +44,11 @@ class ReplayDevice(Device):
         self.inputs.append(("tap", x, y))
         if self.advance_on_input:
             self._advance()
+
+    def assttyys_press(self, x, y, press_ms: int) -> None:
+        validate_press_ms(press_ms)
+        # Keep replay's historical input tuple shape while Controller.ops retains press_ms.
+        self.tap(x, y, press_ms)
 
     def swipe(self, p1, p2, duration_ms=400):
         self.inputs.append(("swipe", tuple(p1), tuple(p2)))
