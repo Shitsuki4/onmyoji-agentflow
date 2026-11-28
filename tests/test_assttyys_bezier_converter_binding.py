@@ -5,6 +5,7 @@ Requires the frozen Bezier-Shell runtime patch plus this converter follow-up.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -197,6 +198,92 @@ def test_different_linked_common_is_explicitly_rejected_not_flattened_to_root():
                    for _s, a in selected_actions(raw))
     with pytest.raises(UnsupportedHandler, match="incompatible native contracts"):
         bind_named_schemes("linked", "TARGET_EXPLORE", stages)
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_changed_shell_backend_rejects_before_other_sources_lowering_or_schema(tmp_path, monkeypatch, newline):
+    source = tmp_path / "resources/upstream/assttyys/programs/src"
+    backend = source / "src/system/MyAutomator.ts.txt"
+    backend.parent.mkdir(parents=True)
+    backend.write_bytes(newline.join([
+        b"// changed Shell backend", b"sleep(time + 201 + random(0, randomSleep));", b""]))
+    reads, later_calls = [], []
+    read_bytes = Path.read_bytes
+
+    def observe_read(path):
+        reads.append(path)
+        return read_bytes(path)
+
+    def forbidden(*_args, **_kwargs):
+        later_calls.append("parser/lowering/schema")
+        raise AssertionError("backend mismatch must reject before candidate generation")
+
+    monkeypatch.setattr(Path, "read_bytes", observe_read)
+    monkeypatch.setattr(schemes_module, "scheme_definitions", forbidden)
+    monkeypatch.setattr(team, "team_workflow", forbidden)
+    monkeypatch.setattr(schemes_module, "load_workflow", forbidden)
+    with pytest.raises(UnsupportedHandler, match=r"snapshot fingerprint mismatch: src/system/MyAutomator\.ts"):
+        schemes_module.compile_assttyys_scheme(tmp_path, "TARGET", source_tap_type=2)
+    assert reads == [backend.resolve()] and later_calls == []
+
+    # A legacy call must still read schemeList first, not depend on the backend.
+    # This deliberately partial stage has no schemeList: no parser can be reached.
+    for options in ({}, {"source_tap_type": None}):
+        reads.clear()
+        with pytest.raises(FileNotFoundError):
+            schemes_module.compile_assttyys_scheme(tmp_path, "TARGET", **options)
+        assert reads == [(source / "src/common/schemeList.ts.txt").resolve()]
+        assert later_calls == []
+
+
+@pytest.mark.parametrize("source_format", ["raw", "lf"])
+@pytest.mark.parametrize("title", ["个人探索", "寮活动启动器"])
+def test_staged_shell_backend_preserves_valid_defaults_and_rejects_opt_in_wait_change(
+        staged_snapshot, title, source_format, monkeypatch):
+    backend = (staged_snapshot / "resources/upstream/assttyys/programs/src/src/system/MyAutomator.ts.txt").resolve()
+    original = backend.read_bytes()
+    raw = original if source_format == "raw" else original.replace(b"\r\n", b"\n")
+    expected_pin = "e4b5e1ff7ff3d4ad5bb6d0b1f7cfec68c73b89ab52bceb90c58b112e5a94089f"
+    assert schemes_module._SOURCE_SHELL_BACKEND_PIN == expected_pin
+    assert hashlib.sha256(raw.replace(b"\r\n", b"\n")).hexdigest() == expected_pin
+    old_wait = b"sleep(time + 200 + random(0, randomSleep));"
+    assert raw.count(old_wait) == 1
+    changed = raw.replace(old_wait, b"sleep(time + 201 + random(0, randomSleep));", 1)
+    legacy = schemes_module.compile_assttyys_scheme(staged_snapshot, title)
+    backend_reads, later_calls = [], []
+    read_bytes = Path.read_bytes
+    backend_bytes = raw
+
+    def selected_backend_read(path):
+        if path == backend:
+            backend_reads.append(path)
+            return backend_bytes
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", selected_backend_read)
+    # Unchanged raw/LF input preserves defaults. Existing catalog dependencies
+    # may read the backend too; no claim is made about legacy read counts.
+    for options in ({}, {"source_tap_type": None}):
+        candidate = schemes_module.compile_assttyys_scheme(staged_snapshot, title, **options)
+        assert candidate == legacy
+        assert dump_yaml(candidate["workflow"]) == dump_yaml(legacy["workflow"])
+    backend_reads.clear()
+    pinned_candidate = schemes_module.compile_assttyys_scheme(staged_snapshot, title, source_tap_type=2)
+    assert selected_actions(pinned_candidate["workflow"])
+    assert backend_reads and all(path == backend for path in backend_reads)
+    backend_reads.clear()
+    backend_bytes = changed
+
+    def forbidden(*_args, **_kwargs):
+        later_calls.append("parser/lowering/schema")
+        raise AssertionError("changed source wait must not reach candidate generation")
+
+    monkeypatch.setattr(schemes_module, "scheme_definitions", forbidden)
+    monkeypatch.setattr(team, "team_workflow", forbidden)
+    monkeypatch.setattr(schemes_module, "load_workflow", forbidden)
+    with pytest.raises(UnsupportedHandler, match=r"snapshot fingerprint mismatch: src/system/MyAutomator\.ts"):
+        schemes_module.compile_assttyys_scheme(staged_snapshot, title, source_tap_type=2)
+    assert backend_reads == [backend] and later_calls == []
 
 
 @pytest.fixture
