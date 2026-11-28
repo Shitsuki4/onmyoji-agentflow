@@ -103,12 +103,198 @@ def read_card(boxes, frame=None, template_dir=None):
     return FosterCandidate("", stars, card_types.pop(), remaining), "known"
 
 
+# Native friend-panel ownership contract, in original 1280x720 coordinates.
+# Thumbnail assets begin at x=530..543. The full pass preserves the legacy
+# context; the second pass applies the explicit nickname-column ROI. A box in
+# the intervening strip is unresolved, never shortened to fit.
+_FRIEND_ROI = (200, 145, 430, 460)
+_FRIEND_NICKNAME_ROI = (318, 145, 212, 460)
+_FRIEND_COLUMNS = ((200, 318), (318, 530), (543, 616))
+_FRIEND_ROW_Y = (155, 590)
+_FRIEND_ROW_MATCH_X_TOLERANCE = 8
+_FRIEND_ROW_MATCH_Y_TOLERANCE = 8
+_UNRESOLVED_FRIEND_NICKNAME = "\x00FOSTER_UNRESOLVED_NICKNAME\x00"
+
+
+def _friend_box(box):
+    try:
+        name, x, y = box
+        name, x, y = str(name), int(x), int(y)
+    except (TypeError, ValueError):
+        return None
+    if not name.strip():
+        return None
+    return name, x, y
+
+
+def _colored_friend_label_bands(frame):
+    """Find compact, saturated text bands in the name column from pixels only."""
+    if frame is None or frame.shape != (720, 1280, 3):
+        return []
+    import cv2
+    import numpy as np
+
+    x0, x1 = _FRIEND_COLUMNS[1]
+    y0, y1 = 145, 605
+    hsv = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    colored = cv2.inRange(hsv, (0, 65, 65), (179, 255, 255))
+    active = np.flatnonzero(np.count_nonzero(colored, axis=1) > 0)
+    groups = np.split(active, np.flatnonzero(np.diff(active) > 2) + 1) if len(active) else []
+    bands = []
+    for group in groups:
+        top, bottom = int(group[0]), int(group[-1]) + 1
+        height = bottom - top
+        band = colored[top:bottom]
+        ys, xs = np.nonzero(band)
+        if not 7 <= height <= 28 or len(xs) < 18:
+            continue
+        left, right = int(xs.min()) + x0, int(xs.max()) + x0 + 1
+        if not 8 <= right - left <= 110:
+            continue
+        if int(np.max(np.count_nonzero(band, axis=1))) > 100:
+            continue
+        bands.append((left, top + y0, right, bottom + y0))
+    return bands
+
+
+def _corroborated_friend_rows(full_boxes, nickname_boxes, colored_label_bands=()):
+    """Keep one-to-one OCR agreements; exclude only geometrically owned color labels."""
+    full = []
+    recent_badges = []
+    unresolved_full = []
+    unresolved = set()
+    left, right = _FRIEND_COLUMNS[1]
+    icon_left = _FRIEND_COLUMNS[2][0]
+    icon_right = _FRIEND_COLUMNS[2][1]
+    y_min, y_max = _FRIEND_ROW_Y
+
+    for raw in full_boxes:
+        box = _friend_box(raw)
+        if box is None:
+            continue
+        name, x, y = box
+        if not y_min <= y <= y_max:
+            continue
+        # The badge is anchored at the row's upper-right label position; the
+        # same text in the nickname column remains ordinary OCR evidence.
+        if "".join(name.split()) == "最近寄养" and 480 <= x < right:
+            recent_badges.append(box)
+        elif left <= x < right:
+            full.append(box)
+        elif right <= x < icon_left:
+            unresolved_full.append(box)
+            unresolved.add((name.strip(), y))
+        # The portrait/badge and thumbnail columns have separate owners.
+        # Their OCR is not nickname evidence, including when it is numeric.
+        elif icon_left <= x < icon_right or _FRIEND_COLUMNS[0][0] <= x < left:
+            continue
+
+    nickname = []
+    for raw in nickname_boxes:
+        box = _friend_box(raw)
+        if box is None:
+            continue
+        name, x, y = box
+        if left <= x < right and y_min <= y <= y_max:
+            nickname.append(box)
+
+    badge_fragments = set()
+    for nickname_index, (nickname_name, nickname_x, nickname_y) in enumerate(nickname):
+        fragment = "".join(nickname_name.split())
+        if not fragment:
+            continue
+        for badge_name, badge_x, badge_y in recent_badges:
+            badge = "".join(badge_name.split())
+            if (not badge.startswith(fragment)
+                    or abs(nickname_x - badge_x) > 24 or abs(nickname_y - badge_y) > 3):
+                continue
+            nickname_collision = any(
+                abs(full_y - nickname_y) <= 12 for _full_name, _full_x, full_y in full
+            )
+            if not nickname_collision:
+                badge_fragments.add(nickname_index)
+                break
+    nickname = [box for index, box in enumerate(nickname) if index not in badge_fragments]
+
+    title_links = {}
+    for nickname_index, (nickname_name, nickname_x, nickname_y) in enumerate(nickname):
+        own_full = [index for index, (name, x, y) in enumerate(full)
+                    if foster_friend_key(name) == foster_friend_key(nickname_name)
+                    and abs(x - nickname_x) <= _FRIEND_ROW_MATCH_X_TOLERANCE
+                    and abs(y - nickname_y) <= _FRIEND_ROW_MATCH_Y_TOLERANCE]
+        if len(own_full) != 1:
+            continue
+        possible_bands = [band for band in colored_label_bands
+                          if band[0] - 4 <= nickname_x < band[2] + 4
+                          and band[1] - 3 <= nickname_y <= band[3] + 3]
+        if possible_bands:
+            continue
+        attached_titles = []
+        for full_index, (_name, x, y) in enumerate(full):
+            color_bands = [band for band in colored_label_bands
+                           if band[0] - 4 <= x < band[2] + 4
+                           and band[1] - 3 <= y <= band[3] + 3]
+            if (len(color_bands) == 1 and 16 <= nickname_y - y <= 48
+                    and abs(nickname_x - x) <= 110):
+                attached_titles.append(full_index)
+        if len(attached_titles) == 1:
+            title_links.setdefault(attached_titles[0], []).append(nickname_index)
+
+    proven_titles = {full_index for full_index, owners in title_links.items() if len(owners) == 1}
+    removed_title_boxes = [full[index] for index in proven_titles]
+    full = [box for index, box in enumerate(full) if index not in proven_titles]
+    nickname = [box for box in nickname if not any(
+        foster_friend_key(box[0]) == foster_friend_key(title[0])
+        and abs(box[1] - title[1]) <= _FRIEND_ROW_MATCH_X_TOLERANCE
+        and abs(box[2] - title[2]) <= _FRIEND_ROW_MATCH_Y_TOLERANCE
+        for title in removed_title_boxes)]
+
+    edges = []
+    reverse_edges = [[] for _ in nickname]
+    for full_index, (full_name, full_x, full_y) in enumerate(full):
+        matches = [index for index, (name, nickname_x, nickname_y) in enumerate(nickname)
+                   if foster_friend_key(full_name) == foster_friend_key(name)
+                   and abs(full_x - nickname_x) <= _FRIEND_ROW_MATCH_X_TOLERANCE
+                   and abs(full_y - nickname_y) <= _FRIEND_ROW_MATCH_Y_TOLERANCE]
+        edges.append(matches)
+        for index in matches:
+            reverse_edges[index].append(full_index)
+
+    accepted = []
+    for full_index, box in enumerate(full):
+        matches = edges[full_index]
+        if len(matches) == 1 and len(reverse_edges[matches[0]]) == 1:
+            accepted.append(box)
+        else:
+            unresolved_full.append(box)
+            unresolved.add((box[0].strip(), box[2]))
+    for nickname_index, box in enumerate(nickname):
+        if len(reverse_edges[nickname_index]) != 1:
+            unresolved.add((box[0].strip(), box[2]))
+
+    accepted.extend(recent_badges)
+    accepted.extend(unresolved_full)
+    accepted.extend((_UNRESOLVED_FRIEND_NICKNAME + name, right, y)
+                    for name, y in sorted(unresolved))
+    return accepted
+
+
+def _exclusive_friend_rows(rows):
+    centers = sorted(y for _, _, y in rows)
+    return (all(name.strip() and 318 <= x < 530 and 155 <= y <= 590 for name, x, y in rows)
+            and all(lower - upper >= 89 for upper, lower in zip(centers, centers[1:])))
+
+
 def selected_friend(frame, rows):
     """Read the nickname inside the unique highlighted row on the 1280x720 friend panel."""
     import cv2
     import numpy as np
 
     if frame is None or frame.shape != (720, 1280, 3):
+        return None
+    rows = list(rows)
+    if (not _exclusive_friend_rows(rows)
+            or len({foster_friend_key(name) for name, _, _ in rows}) != len(rows)):
         return None
     top, bottom = 162, 605
     panel = cv2.cvtColor(frame[top:bottom, 320:600], cv2.COLOR_BGR2HSV)
@@ -150,7 +336,7 @@ def foster_friend_key(name):
 
 
 def read_foster_friend_rows(frame, reader, *, cross_region=False):
-    """Read each nickname, excluding coloured server names and account badges."""
+    """Read nicknames only when the legacy and owner-column OCR agree."""
     if cross_region and frame.shape == (720, 1280, 3):
         import cv2
 
@@ -159,7 +345,10 @@ def read_foster_friend_rows(frame, reader, *, cross_region=False):
         hsv = cv2.cvtColor(labels, cv2.COLOR_BGR2HSV)
         text = cv2.inRange(hsv, (0, 0, 0), (179, 102, 124))
         labels[text == 0] = 255
-    return reader(frame, [200, 145, 430, 460])
+    colored_label_bands = _colored_friend_label_bands(frame)
+    full_boxes = reader(frame, list(_FRIEND_ROI))
+    nickname_boxes = reader(frame, list(_FRIEND_NICKNAME_ROI))
+    return _corroborated_friend_rows(full_boxes, nickname_boxes, colored_label_bands)
 
 
 def _unread_cross_friend_centers(frame, rows):
@@ -228,12 +417,17 @@ class FosterSelector:
     def step(self, boxes, card_boxes, frame=None, template_dir=None, *, active_region=None):
         from dataclasses import replace
         tabs = [[250, 115, 285, 135], [370, 115, 405, 135]]
+        boxes = list(boxes)
+        if any(str(name).startswith(_UNRESOLVED_FRIEND_NICKNAME) for name, _, _ in boxes):
+            return {"stop": {"reason": "好友昵称归属存在歧义，暂停核对", "result": "blocked"}}
         rows = [(text.strip(), coord_x, coord_y) for text, coord_x, coord_y in boxes
-                if 315 <= coord_x <= 610 and 155 <= coord_y <= 590 and text.strip()]
+                if 318 <= coord_x < 530 and 155 <= coord_y <= 590 and text.strip()]
         if self.require_highlight:
             rows = [(foster_friend_key(name), x, y) for name, x, y in rows if "最近寄养" not in name.replace(" ", "")]
             if len({row[0] for row in rows}) != len(rows):
                 return {"stop": {"reason": "当前好友列表有重复昵称，暂停核对寄养", "result": "blocked"}}
+            if not _exclusive_friend_rows(rows):
+                return {"stop": {"reason": "好友昵称未能独占匹配列表行，暂停核对", "result": "blocked"}}
         rows.sort(key=lambda box: box[2])
         if self.require_highlight and active_region is None:
             return {"stop": {"reason": "未能明确识别当前好友列表标签", "result": "blocked"}}
