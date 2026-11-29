@@ -1,6 +1,7 @@
 """Source-pinned native OAS login harvest, with explicit unresolved inputs."""
 from __future__ import annotations
 
+import copy
 import re
 from pathlib import Path
 
@@ -9,7 +10,7 @@ from .navigation_native import NavigationCompiler
 from .oas_battle import _Sources, _ref
 from ..device.adb import ONMYOJI_PACKAGE
 from ..workflow.oas_schedule import SERVER_TIMING
-from ..workflow.schema import RESTART_CONFIRMATION
+from ..workflow.schema import RESTART_CONFIRMATION, SENSITIVE
 
 LOGIN = "tasks/Restart/login.py"
 HARVEST_PINS = {
@@ -82,11 +83,12 @@ LOGIN_CALLBACK_TIMEOUT_S = 720
 
 
 class _LoginBuilder:
-    def __init__(self, sources, resource_dir, prefix):
+    def __init__(self, sources, resource_dir, prefix, *, soul_overflow=None):
         self.sources = sources
         self.assets = NavigationCompiler({}, resource_dir)
         self.checked = set()
         self.prefix = prefix
+        self.soul_overflow = copy.deepcopy(soul_overflow)
         self.obligations = []
         self.track_taps = False
         self.raw = {
@@ -100,6 +102,7 @@ class _LoginBuilder:
             "vars": {self.var(name): value for name, value in {
                 "phase": "harvest", "idle_since": -1, "since": 0, "courtyard_done": False,
                 "courtyard_claims": 0, "mail_intent": "", "returned": False,
+                "skip_default": False, "overflow_actions_before": 0,
             }.items()},
             "states": [],
             "loop_delay_ms": 0,
@@ -107,6 +110,9 @@ class _LoginBuilder:
                        "unknown_timeout_s": 15, "max_repeat": 10000},
             "default_result": "unknown",
         }
+        # An intent is not approval. With no caller-reviewed dialog binding,
+        # even this exact purpose still reaches the original fail-safe.
+        self.raw["params"]["soul_overflow_purpose"] = {"default": ""}
 
     def var(self, name):
         return self.prefix + "_" + name
@@ -393,7 +399,8 @@ class _LoginBuilder:
         self.click("confirm_same_server", "same_server", (146, 149), "I_LOGIN_SPECIFIC_SERVE", 2000,
                    button="C_LOGIN_ENSURE_LOGIN_CHARACTER_IN_SAME_SVR")
         self.await_frame("same_server", (145, 152))
-        self.state("start_harvest", "after_login", (186, 192), [self.goto("harvest")], guard="enable_harvest")
+        self.state("start_harvest", "after_login", (186, 192),
+                   [self.goto("harvest", skip_default=False)], guard="enable_harvest")
         self.state("skip_harvest", "after_login", (186, 192), [self.goto("returned", returned=True)])
 
     def restart_guard(self):
@@ -476,6 +483,34 @@ class _LoginBuilder:
 
     def harvest(self):
         phase = "harvest"
+        # A generic small confirm is NOT an overflow recognizer. Handle it
+        # before background reward markers so an unrelated modal cannot cause
+        # a click through to the underlying courtyard. No real dialog wording
+        # or template is inferred here; the caller owns that missing evidence.
+        if self.soul_overflow is not None:
+            binding = self.soul_overflow
+            stamp = self.var("overflow_actions_before")
+            skip = self.var("skip_default")
+            idle = self.var("idle_since")
+            self.click("confirm_soul_overflow", phase, (242, 247), "I_UI_CONFIRM_SAMLL", 2500,
+                       task="GlobalGame", guard="soul_overflow_purpose == 'soul_overflow'",
+                       context=[copy.deepcopy(binding["context"]),
+                                {"not": self.image("I_HARVEST_ZIDU")},
+                                {"not": self.image("I_UI_CONFIRM", task="GlobalGame")}],
+                       before=[self.set(overflow_actions_before="actions")],
+                       afterwards=[self.set(
+                           skip_default=f"{skip} or actions > {stamp}",
+                           idle_since=f"elapsed_ms* (actions > {stamp}) + {idle} * (actions <= {stamp})")])
+            # Keep the existing pending-confirmation route. The native input
+            # rechecks the ENTIRE state after this potentially long wait.
+            self.raw["states"][-1]["do"].insert(0, {
+                "confirm": binding["category"],
+                "detail": "purpose=soul_overflow; " + binding["detail"]
+                          + "; caller evidence=" + binding["evidence_ref"],
+            })
+        # Retain the source obligation even when the caller supplies a binding.
+        self.block("soul_overflow", phase, (242, 247), "Soul overflow requires an identified dialog and an explicit disposition",
+                   self.image("I_UI_CONFIRM_SAMLL", task="GlobalGame"))
         self.burst(phase, (213, 217))
         self.reward(phase, (219, 226), clock_reset=True)
         for name, target, interval, line in (
@@ -484,8 +519,6 @@ class _LoginBuilder:
             ("pet_house", "I_HARVEST_BACK_PET_HOUSE", 600, 238),
         ):
             self.click(name, phase, (line, line + 2), target, interval, clock_reset=True)
-        self.block("soul_overflow", phase, (242, 247), "Soul overflow requires an identified dialog and an explicit disposition",
-                   self.image("I_UI_CONFIRM_SAMLL", task="GlobalGame"))
         confirmation = {"any": [self.image("I_UI_CONFIRM", task="GlobalGame"),
                                 self.image("I_UI_CONFIRM_SAMLL", task="GlobalGame")]}
         # Keep the source obligation for unrelated confirmation evidence;
@@ -514,14 +547,15 @@ class _LoginBuilder:
         self.click("sign_999", phase, (283, 286), "I_HARVEST_SIGN_999", 1500, clock_reset=True)
         self.state("visit_mail", phase, (287, 290), [self.goto("mail_enter", mail_intent="''")],
                    {"any": [self.image(MAIL_ICON), self.image(MAIL_COPY), self.image(READ_MAIL)]},
-                   guard="enable_mail")
+                   guard=f"enable_mail and not {self.var('skip_default')}")
         for name, target, interval, line, threshold in (
             ("ap", "I_HARVEST_AP", 1000, 291, .7),
             ("soul_bonus", "I_HARVEST_SOUL", 1000, 295, None),
             ("guild_reward", "I_HARVEST_GUILD_REWARD", 2000, 299, None),
         ):
             self.click(name, phase, (line, line + 2), target, interval, threshold=threshold, clock_reset=True)
-        self.state("select_soul", phase, (302, 308), [self.goto("soul_first")], self.image("I_HARVEST_SOUL_1"))
+        self.state("select_soul", phase, (302, 308), [self.goto("soul_first")],
+                   self.image("I_HARVEST_SOUL_1"), guard=f"not {self.var('skip_default')}")
         self.harvest_red_close(phase)
         idle = self.var("idle_since")
         self.state("idle_start", phase, (316, 318), [self.set(idle_since="elapsed_ms")], guard=f"{idle} < 0")
@@ -637,15 +671,29 @@ class _LoginBuilder:
         self.await_frame(phase, (365, 400))
 
 
-def _compile_fragment(source_root, resource_dir, prefix, *, android_login):
+def _compile_fragment(source_root, resource_dir, prefix, *, android_login, soul_overflow=None):
     if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", prefix):
         raise ValueError("prefix must be a native identifier")
+    if soul_overflow is not None:
+        if not isinstance(soul_overflow, dict):
+            raise ValueError("soul_overflow needs an explicit caller-reviewed binding")
+        context = soul_overflow.get("context")
+        if (set(soul_overflow) != {"purpose", "context", "category", "detail", "evidence_ref"}
+                or soul_overflow.get("purpose") != "soul_overflow"
+                or not isinstance(context, dict) or set(context) != {"res"}
+                or not isinstance(context.get("res"), str)
+                or not context["res"].startswith("CallerConfirmedOverflow::")
+                or not context["res"].removeprefix("CallerConfirmedOverflow::")
+                or soul_overflow.get("category") not in SENSITIVE
+                or any(not isinstance(soul_overflow.get(key), str) or not soul_overflow[key].strip()
+                       for key in ("detail", "evidence_ref"))):
+            raise ValueError("soul_overflow needs a purpose-owned dialog resource, disposition and evidence reference")
     sources = _Sources(Path(source_root))
     pins = {**HARVEST_PINS, **(LOGIN_PINS if android_login else {})}
     for (path, symbol), fingerprint in pins.items():
         if source_node_hash(sources.node(path, symbol), style="compact-314") != fingerprint:
             raise ValueError(f"Review changed login/harvest source: {path}::{symbol}")
-    builder = _LoginBuilder(sources, resource_dir, prefix)
+    builder = _LoginBuilder(sources, resource_dir, prefix, soul_overflow=soul_overflow)
     if android_login:
         builder.login()
     builder.harvest()
@@ -667,6 +715,12 @@ def _compile_fragment(source_root, resource_dir, prefix, *, android_login):
         "source_files": sorted(sources.files.values(), key=lambda item: item["path"]),
         "source_obligations": builder.obligations,
         "result_var": builder.var("returned"),
+        "soul_overflow": {
+            "caller_binding": copy.deepcopy(soul_overflow),
+            "skip_default_var": builder.var("skip_default"),
+            "source_obligation_retained": True,
+            "default_enabled": False,
+        },
         "caller_requirements": ["Invoke after verified login and bind the effective costume/asset set",
                                 "Bind Restart.harvest_config.enable before entering this fragment"],
         "adaptations": ["Exact resolution required for every input, including during nested source loops",
@@ -711,11 +765,11 @@ def _compile_fragment(source_root, resource_dir, prefix, *, android_login):
     return raw
 
 
-def compile_login_harvest(source_root, resource_dir, *, prefix="oas_harvest"):
+def compile_login_harvest(source_root, resource_dir, *, prefix="oas_harvest", soul_overflow=None):
     """Build an offline fragment for the harvest portion of LoginHandler."""
-    return _compile_fragment(source_root, resource_dir, prefix, android_login=False)
+    return _compile_fragment(source_root, resource_dir, prefix, android_login=False, soul_overflow=soul_overflow)
 
 
-def compile_android_login(source_root, resource_dir, *, prefix="oas_login"):
+def compile_android_login(source_root, resource_dir, *, prefix="oas_login", soul_overflow=None):
     """Build the source-pinned Android login and default harvest callback."""
-    return _compile_fragment(source_root, resource_dir, prefix, android_login=True)
+    return _compile_fragment(source_root, resource_dir, prefix, android_login=True, soul_overflow=soul_overflow)
