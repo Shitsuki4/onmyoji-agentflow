@@ -164,7 +164,8 @@ def _bind_body(raw, body, call, result_var):
 
 def compile_navigation_family(source_root, resource_dir, *, prefix="nav", destination="page_main",
                               battle_config, calibrations=None, android_login=False, separate_battle_defaults=False,
-                              asset_overrides=None, courtyard_costume=0, oas_source_login_red_close=False):
+                              asset_overrides=None, courtyard_costume=0, oas_source_login_red_close=False,
+                              soul_overflow=None):
     """Bind native navigation helpers and the source's freshly constructed fallback.
 
     battle_config='task' retains every runtime GeneralBattle config arm;
@@ -174,6 +175,7 @@ def compile_navigation_family(source_root, resource_dir, *, prefix="nav", destin
     dynamic Config facade has been audited. Remaining obligations are retained.
     oas_source_login_red_close is a strict, Android-only, single-leaf opt-in;
     it requires an explicitly selected ADB device and never selects a backend.
+    soul_overflow is Android-only and is validated by the existing login leaf.
     """
     if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", prefix):
         raise ValueError("prefix must be a native identifier")
@@ -183,6 +185,8 @@ def compile_navigation_family(source_root, resource_dir, *, prefix="nav", destin
         raise ValueError("separate battle defaults require the default battle binding")
     if type(android_login) is not bool:
         raise ValueError("android_login must explicitly bind an Android caller")
+    if soul_overflow is not None and not android_login:
+        raise ValueError("soul_overflow requires android_login=True")
     if type(oas_source_login_red_close) is not bool:
         raise ValueError("oas_source_login_red_close must be a strict bool")
     if oas_source_login_red_close and not android_login:
@@ -230,7 +234,7 @@ def compile_navigation_family(source_root, resource_dir, *, prefix="nav", destin
                 obligations.append(obligation)
         source_files.update({item["path"]: item for item in battle_packet["source_files"]})
     if android_login:
-        login = compile_android_login(source_root, resource_dir, prefix=login_call)
+        login = compile_android_login(source_root, resource_dir, prefix=login_call, soul_overflow=soul_overflow)
         if oas_source_login_red_close:
             login_source_contract = _bind_login_red_close_source(login, login_call)
         login_contract = login["harvest_contract"]
