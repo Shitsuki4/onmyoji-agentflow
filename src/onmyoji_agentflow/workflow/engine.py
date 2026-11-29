@@ -913,6 +913,14 @@ class Runner:
                     st["when"], {"res": tabs[region]}, {"not": {"res": tabs[1 - region]}}, button,
                 ]}}
                 tap = {"click_found": True, "use_match_size": True, "recheck": True, "delay": 1500}
+                if "oas_source" in enter:
+                    tap.update(oas_source=enter["oas_source"], delay=500)
+                    try:
+                        validate_oas_action(tap)
+                        if tap["oas_source"]["target"] != "rule_image":
+                            raise ValueError("foster ENTER requires target: rule_image")
+                    except ValueError as error:
+                        raise WorkflowError(f"state {st['id']}: {error}") from None
 
                 def recheck_selected_card():
                     fresh_rows = friend_rows(self._frame)
@@ -928,7 +936,11 @@ class Runner:
 
                 def enter_realm():
                     x, y, width, height = self._found_box
-                    self.ctl.click((x, y, x + width, y + height), tap["delay"])
+                    rect = (x, y, x + width, y + height)
+                    if "oas_source" in tap:
+                        self._oas_or_legacy_click(rect, tap, tap["delay"])
+                    else:
+                        self.ctl.click(rect, tap["delay"])
 
                 result = self._input(guarded, tap, enter_realm, prepare=recheck_selected_card)
                 if result is None:

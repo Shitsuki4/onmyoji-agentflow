@@ -754,12 +754,21 @@ def validate_action(a, resources: dict, variables: set, where: str):
                 raise WorkflowError(f"{where}: 跨区昵称校准需要唯一的昵称及图片资源")
         if "enter_realm" in v:
             enter = v["enter_realm"]
-            if ("selected_tabs" not in v or not isinstance(enter, dict) or set(enter) != {"button", "entered_var"}
+            if ("selected_tabs" not in v or type(enter) is not dict
+                    or not {"button", "entered_var"} <= set(enter) <= {"button", "entered_var", "oas_source"}
                     or not isinstance(enter["button"], str)
                     or resources.get(enter["button"], {}).get("type") != "image"
                     or not isinstance(enter["entered_var"], str) or enter["entered_var"] not in variables
                     or enter["entered_var"] in RUN_METRICS):
                 raise WorkflowError(f"{where}: 进入好友结界需要双区核对、按钮图片和已声明的输出变量")
+            if "oas_source" in enter:
+                try:
+                    validate_oas_action({"click_found": True, "use_match_size": True, "recheck": True,
+                                         "delay": 500, "oas_source": enter["oas_source"]})
+                    if enter["oas_source"]["target"] != "rule_image":
+                        raise ValueError("foster ENTER requires target: rule_image")
+                except ValueError as error:
+                    raise WorkflowError(f"{where}.enter_realm: {error}") from None
     elif key == "select_foster_unit":
         if not isinstance(v, dict) or not v.get("required_text"):
             raise WorkflowError(f"{where}: select_foster_unit 需要 required_text")
