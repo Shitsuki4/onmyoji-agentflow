@@ -22,7 +22,8 @@ PINS = {
 
 
 def compile_pets_candidate(source_root, resource_dir, *, calibrations=None, courtyard_costume=0,
-                           oas_source_login_red_close=False, soul_overflow=None):
+                           oas_source_login_red_close=False, soul_overflow=None,
+                           battle_costume=0, shikigami_costume=0):
     """Lower the reachable Pets.run/_feed path for an isolated Runner."""
     if type(oas_source_login_red_close) is not bool:
         raise ValueError("oas_source_login_red_close must be a strict bool")
@@ -36,7 +37,8 @@ def compile_pets_candidate(source_root, resource_dir, *, calibrations=None, cour
     packet = compile_navigation_family(source_root, resource_dir, prefix="pet_nav", destination="page_main",
                                        battle_config="default", android_login=True, calibrations=calibrations,
                                        oas_source_login_red_close=oas_source_login_red_close,
-                                       soul_overflow=soul_overflow)
+                                       soul_overflow=soul_overflow, battle_costume=battle_costume,
+                                       shikigami_costume=shikigami_costume)
     raw = packet["workflow"]
     raw["name"], raw["title"] = "oas_pets_natively_staged", "宠物小屋"
     bind_schedule(source_root, raw)
