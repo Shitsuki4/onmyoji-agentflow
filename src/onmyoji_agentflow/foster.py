@@ -285,6 +285,67 @@ def _exclusive_friend_rows(rows):
             and all(lower - upper >= 89 for upper, lower in zip(centers, centers[1:])))
 
 
+def _selected_friend_occluded_border(frame, rows, full_bands):
+    """Recover one complete native row; never search around a requested name."""
+    import cv2
+    import numpy as np
+
+    # Fixed 1280x720 UI geometry, not connected-component fitting.
+    # Evidence: e1fc41892ff742cb9c133f921f479ad4/frame-002..004.png.
+    # The recent-foster badge obscures the upper edge within x=470..560.
+    # x=320:450 avoids it; both actual side walls must independently agree.
+    top, bottom = 162, 605
+    if len(full_bands) > 2:
+        return None
+    hsv = cv2.cvtColor(frame[top:bottom, 206:622], cv2.COLOR_BGR2HSV)
+    purple = cv2.inRange(hsv, (116, 105, 115), (157, 255, 255))
+    segment = purple[:, 320 - 206:450 - 206]
+    lines = np.flatnonzero(
+        np.count_nonzero(segment, axis=1) >= segment.shape[1] * .8
+    ) + top
+    bands = [band for band in np.split(
+        lines, np.flatnonzero(np.diff(lines) > 8) + 1
+    ) if len(band) >= 2]
+    # Inspect the entire panel, before using any nickname position. Extra
+    # bands, a second rectangle or an incomplete rectangle are not discarded.
+    if len(bands) != 2:
+        return None
+    upper, lower = [float(np.mean(band)) for band in bands]
+    if not 89 <= lower - upper <= 112:
+        return None
+
+    # Every original full-width observation must agree one-to-one with the
+    # recovered edges. Do not ignore contradictory original colour evidence.
+    owners = []
+    for band in full_bands:
+        matches = [index for index, edge in enumerate((upper, lower))
+                   if abs(float(np.mean(band)) - edge) <= 8]
+        if len(matches) != 1:
+            return None
+        owners.append(matches[0])
+    if len(set(owners)) != len(owners):
+        return None
+
+    wall_top, wall_bottom = int(upper) + 8, int(lower) - 8
+    if wall_bottom - wall_top < 20:
+        return None
+    for left, right in ((206, 222), (606, 622)):
+        wall = purple[wall_top - top:wall_bottom - top,
+                      left - 206:right - 206]
+        # Original >=3 purple pixels on >=80% of wall rows, corroborated
+        # by >=3 fixed columns spanning >=80% of the same wall height.
+        # The column check prevents scattered purple marks imitating a wall.
+        if (np.mean(np.count_nonzero(wall, axis=1) >= 3) < .8
+                or np.count_nonzero(
+                    np.count_nonzero(wall, axis=0) >= wall.shape[0] * .8
+                ) < 3):
+            return None
+
+    center = (upper + lower) / 2
+    matches = [name for name, _, y in rows if abs(y - center) <= 24]
+    return matches[0] if len(matches) == 1 else None
+
+
 def selected_friend(frame, rows):
     """Read the nickname inside the unique highlighted row on the 1280x720 friend panel."""
     import cv2
@@ -294,7 +355,9 @@ def selected_friend(frame, rows):
         return None
     rows = list(rows)
     if (not _exclusive_friend_rows(rows)
-            or len({foster_friend_key(name) for name, _, _ in rows}) != len(rows)):
+            or len({foster_friend_key(name) for name, _, _ in rows}) != len(rows)
+            or any("\x00" in name or "FOSTER_UNRESOLVED_NICKNAME" in name
+                   for name, _, _ in rows)):
         return None
     top, bottom = 162, 605
     panel = cv2.cvtColor(frame[top:bottom, 320:600], cv2.COLOR_BGR2HSV)
@@ -304,7 +367,7 @@ def selected_friend(frame, rows):
     if len(bands) == 2:
         upper, lower = [float(np.mean(band)) for band in bands]
         if not 89 <= lower - upper <= 112:
-            return None
+            return _selected_friend_occluded_border(frame, rows, bands)
         center = (upper + lower) / 2
     elif len(bands) == 1:
         border = float(np.mean(bands[0]))
@@ -316,7 +379,7 @@ def selected_friend(frame, rows):
         elif border - 89 < top:
             wall_top, wall_bottom, center = top + 2, int(border) - 8, border - row_height / 2
         else:
-            return None
+            return _selected_friend_occluded_border(frame, rows, bands)
         wall = cv2.cvtColor(frame[wall_top:wall_bottom, 206:222], cv2.COLOR_BGR2HSV)
         if wall.shape[0] < 20:
             return None
@@ -324,7 +387,7 @@ def selected_friend(frame, rows):
         if np.mean(np.count_nonzero(wall_purple, axis=1) >= 3) < .8:
             return None
     else:
-        return None
+        return _selected_friend_occluded_border(frame, rows, bands)
     matches = [name for name, _, y in rows if abs(y - center) <= 24]
     return matches[0] if len(matches) == 1 else None
 
