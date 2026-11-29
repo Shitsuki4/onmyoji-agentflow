@@ -680,7 +680,7 @@ def _bind_friend_placement(raw, resources):
     raw["name"] = "oas_kekkai_utilize_friend_placement_staged"
     raw["params"]["ku_shikigami_order"] = {"default": 7, "min": 1, "max": 7, "choices": list(range(1, 8))}
     raw["vars"].update(ku_foster_slot=0, ku_place_started_ms=-1, ku_place_pick_count=0,
-                       ku_place_return_ms=-1, ku_place_class_since=-1)
+                       ku_place_return_ms=-1, ku_place_class_since=-1, ku_place_rejection_text="")
     position = ["ku_place_x", "ku_place_y", "ku_place_w", "ku_place_h"]
     raw["vars"].update(dict.fromkeys(position, 0))
     tap = {"click_found": True, "use_match_size": True, "recheck": True, "delay": 1100}
@@ -739,15 +739,27 @@ def _bind_friend_placement(raw, resources):
 
     before_timeout = expr("elapsed_ms - ku_place_started_ms <= 120000")
     pending = expr("ku_place_pick_count > 0")
+    # The existing counter is set after a returned unit pick and stays pending
+    # through confirmation, alternate and return. No confirmation/acceptance flag
+    # or friend vacancy is needed to interpret this explicit server rejection.
+    rejection = {"text": "已寄养其他式神", "region": [420, 200, 440, 100],
+                 "var": "ku_place_rejection_text"}
+    raw["states"].append({"id": "ku_place_server_rejected", "when": {"all": [
+        expr("ku_phase == 'foster_place' or ku_phase == 'foster_alternate' or ku_phase == 'foster_return'"),
+        pending, rejection,
+    ]}, "do": [{"fail": "服务器拒绝寄养：已寄养其他式神；本次放置未成功，剩余时间未核对"}]})
+    # Runner rechecks only the selected state's predicate before input, not the
+    # priority list. A toast first seen on that fresh frame must also block input.
+    not_rejected = {"not": {"all": [pending, rejection]}}
     confirm = asset("I_U_CONFIRM_SMALL", growth)
     alternate = asset("I_U_CIRCLE_ALTERNATE", growth)
     alternate_confirm = asset("I_U_CONFIRM_ALTERNATE", growth)
     general = {"any": [asset(name, "GlobalGame") for name in ("I_UI_CONFIRM", "I_UI_CONFIRM_SAMLL")]}
     overlays = {"any": [confirm, alternate, alternate_confirm, general]}
-    step("confirm", "foster_place", [*available, pending, before_timeout, confirm], {**tap, "delay": 500})
-    step("alternate", "foster_place", [*available, pending, before_timeout, alternate],
+    step("confirm", "foster_place", [not_rejected, *available, pending, before_timeout, confirm], {**tap, "delay": 500})
+    step("alternate", "foster_place", [not_rejected, *available, pending, before_timeout, alternate],
          {**tap, "delay": 2500}, advance("foster_alternate"))
-    step("alternate_confirm", "foster_alternate", [*available, pending, before_timeout, alternate_confirm],
+    step("alternate_confirm", "foster_alternate", [not_rejected, *available, pending, before_timeout, alternate_confirm],
          {**tap, "delay": 1500}, advance("foster_place"))
     step("unverified_confirmation", "foster_place", [pending, before_timeout, {"not": confirm}, general],
          {"fail": "寄养后出现通用确认框，待核对其来源和内容"})
@@ -757,7 +769,7 @@ def _bind_friend_placement(raw, resources):
         pick = expr(f"({preferred_pick}) or ku_place_pick_count % 2 == 1") if i == 6 else expr(preferred_pick)
         action = {"click": unit_resources[f"C_SHIKIGAMI_LEFT_{i}"]["rect"],
                   "delay": 4500 if i == 6 else 1500, "recheck": True}
-        step(f"pick_{i}", "foster_place", [*available, before_timeout, {"not": overlays}, pick, {"any": selected_class}],
+        step(f"pick_{i}", "foster_place", [not_rejected, *available, before_timeout, {"not": overlays}, pick, {"any": selected_class}],
              action, {"inc": "ku_place_pick_count"})
 
     step("slot_filled", "foster_place", [realm, {"not": vacancy}, {"not": overlays}, pending, before_timeout],
@@ -774,10 +786,10 @@ def _bind_friend_placement(raw, resources):
          {"fail": "寄养放置后未核对到本方育成界面的有效倒计时"})
     for color in ("RED", "BLUE"):
         back = asset(f"I_UI_BACK_{color}", "GlobalGame")
-        step("exit_friend_" + color.lower(), "foster_return", [{"not": overlays}, realm, back], tap)
-        step("exit_list_" + color.lower(), "foster_return", [panel, back], tap)
-    step("reenter_realm", "foster_return", [guild, asset("I_GUILD_REALM")], tap)
-    step("reenter_growth", "foster_return", [own_realm, {"not": realm}, enter_growth], tap)
+        step("exit_friend_" + color.lower(), "foster_return", [not_rejected, {"not": overlays}, realm, back], tap)
+        step("exit_list_" + color.lower(), "foster_return", [not_rejected, panel, back], tap)
+    step("reenter_realm", "foster_return", [not_rejected, guild, asset("I_GUILD_REALM")], tap)
+    step("reenter_growth", "foster_return", [not_rejected, own_realm, {"not": realm}, enter_growth], tap)
     read_timer = {"ocr": f"{friend}::O_UTILIZE_RES_TIME", "mode": "duration_seconds", "var": "ku_seconds"}
     timed_growth = [growth_panel, {"not": realm}, {"not": asset("I_UTILIZE_ADD")}, read_timer]
     for label, comparison, interval in (
@@ -787,6 +799,9 @@ def _bind_friend_placement(raw, resources):
         step(label, "foster_return", [*timed_growth, expr(f"ku_seconds > 0 and {comparison}")],
              advance("timed", ku_next_delay_seconds=interval, ku_checked_at_ms="elapsed_ms"))
 
+    raw["oas_kekkai_candidate_contract"]["native_adaptations"].append(
+        "Local safety guard for the observed server rejection 已寄养其他式神, not original source behavior. "
+        "Stop the pending placement without inferring acceptance or a remaining duration.")
     for goal in raw["oas_kekkai_candidate_contract"]["source_obligations"]:
         if goal.get("id") == "ku_friend_scan":
             goal["requirement"] = (
