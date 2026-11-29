@@ -37,6 +37,8 @@ from test_oas_source_click import lower_samples, no_common_sampling  # noqa: F40
 FLAG = "oas_source_foster_navigation"
 IMAGE = {"backend": "adb", "target": "rule_image"}
 LEAVES = ("ku_enter_growth", "ku_friend_list_open")
+ENTER = "KekkaiUtilize::I_U_ENTER_REALM"
+FRIEND_VETO = {"not": {"res": ENTER}}
 
 
 def state(raw, name):
@@ -75,6 +77,28 @@ def frozen():
         sys.modules.pop(name, None)
 
 
+@pytest.fixture(scope="module")
+def frozen_j():
+    root = os.environ.get("OAF_FRIEND_VETO_BASELINE_ROOT")
+    if not root:
+        pytest.skip("set OAF_FRIEND_VETO_BASELINE_ROOT to frozen J for friend-veto equivalence")
+    path = Path(root) / "src/onmyoji_agentflow/convert/oas_kekkai_utilize.py"
+    assert path.is_file(), f"frozen J converter missing: {path}"
+    assert path.resolve() != Path(kekkai.__file__).resolve(), "J must not be the modified review worktree"
+    name = "onmyoji_agentflow.convert._frozen_friend_veto_baseline"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        # Trusted frozen J converter only; U remains text/AST/image data.
+        spec.loader.exec_module(module)
+        for function in (module.compile_kekkai_foster_check, module.compile_kekkai_occupied_candidate):
+            assert inspect.signature(function).parameters[FLAG].default is False
+        yield module
+    finally:
+        sys.modules.pop(name, None)
+
+
 @pytest.mark.parametrize("entry,kwargs", [
     ("compile_kekkai_foster_check", {}),
     ("compile_kekkai_occupied_candidate", {}),
@@ -91,6 +115,34 @@ def test_default_raw_yaml_bytes_equal_frozen_g(inert_source, fragments, frozen, 
     assert FLAG not in omitted["oas_kekkai_foster_contract"]
 
 
+@pytest.mark.parametrize("entry,kwargs", [
+    ("compile_kekkai_foster_check", {}),
+    ("compile_kekkai_occupied_candidate", {}),
+    ("compile_kekkai_occupied_candidate", {"scan_friends": True}),
+    ("compile_kekkai_occupied_candidate", {"scan_friends": True, "retry_empty_friends": True,
+                                           "inspect_friend_realm": True, "oas_source_foster_enter": True}),
+    ("compile_kekkai_occupied_candidate", {"scan_friends": True, "retry_empty_friends": True,
+                                           "inspect_friend_realm": True, "place_friend_unit": True,
+                                           "oas_source_foster_enter": True}),
+])
+def test_complete_output_differs_from_frozen_j_only_by_opt_in_friend_veto(
+        inert_source, fragments, frozen_j, entry, kwargs):
+    current = getattr(kekkai, entry)
+    baseline = getattr(frozen_j, entry)
+    old_default = baseline(inert_source, fragments.folder, **kwargs)
+    for options in ({}, {FLAG: False}):
+        actual = current(inert_source, fragments.folder, **kwargs, **options)
+        assert dump_yaml(actual).encode("utf-8") == dump_yaml(old_default).encode("utf-8")
+    old_source = baseline(inert_source, fragments.folder, **kwargs, **{FLAG: True})
+    actual = current(inert_source, fragments.folder, **kwargs, **{FLAG: True})
+    expected = copy.deepcopy(old_source)
+    state(expected, "ku_friend_list_open")["when"]["all"].insert(3, copy.deepcopy(FRIEND_VETO))
+    assert actual == expected
+    assert dump_yaml(actual).encode("utf-8") == dump_yaml(expected).encode("utf-8")
+    # In retry compositions, the old retry veto and bookkeeping remain intact.
+    assert state(actual, "ku_friend_list_open")["do"] == state(old_source, "ku_friend_list_open")["do"]
+
+
 def test_all_unrelated_owner_definitions_and_pins_are_ast_identical_to_g(frozen):
     allowed = {"compile_kekkai_foster_check", "compile_kekkai_occupied_candidate", "_bind_foster_navigation_source"}
 
@@ -102,8 +154,18 @@ def test_all_unrelated_owner_definitions_and_pins_are_ast_identical_to_g(frozen)
     assert untouched(kekkai.__file__) == untouched(frozen.__file__)
 
 
+def test_every_owner_definition_except_navigation_binder_is_ast_identical_to_j(frozen_j):
+    def untouched(path):
+        tree = ast.parse(Path(path).read_text(encoding="utf-8-sig"))
+        tree.body = [node for node in tree.body
+                     if getattr(node, "name", None) != "_bind_foster_navigation_source"]
+        return ast.dump(tree, include_attributes=False)
+
+    assert untouched(kekkai.__file__) == untouched(frozen_j.__file__)
+
+
 @pytest.mark.parametrize("composed", [False, True])
-def test_only_two_actions_and_their_target_options_change(inert_source, fragments, composed):
+def test_only_two_actions_target_options_and_friend_veto_change(inert_source, fragments, composed):
     if composed:
         kwargs = {"scan_friends": True, "retry_empty_friends": True, "inspect_friend_realm": True,
                   "oas_source_foster_enter": True}
@@ -129,6 +191,7 @@ def test_only_two_actions_and_their_target_options_change(inert_source, fragment
         else:
             assert new["when"]["all"][2] == {
                 "res": "KekkaiUtilize::I_UTILIZE_ADD", "threshold": math.nextafter(.8, math.inf)}
+            assert new["when"]["all"].pop(3) == FRIEND_VETO
         new["do"][0] = copy.deepcopy(old["do"][0])
         new["when"]["all"][2] = copy.deepcopy(old["when"]["all"][2])
     assert restored == before  # also protects every retry/identity/veto/placement/ENTER field
@@ -242,16 +305,22 @@ def test_existing_approved_pin_gate_covers_base_task_without_running_it(inert_so
 
 @pytest.fixture
 def leaf_case(tmp_path, fragments, monkeypatch):
-    def build(name, *, changed=None):
+    def build(name, *, changed=None, omit_friend_veto=False):
         compiled = state(fragments.source, name)
         target = copy.deepcopy(compiled["when"]["all"][2])
+        extra_guards = copy.deepcopy(compiled["when"]["all"][3:])
+        if omit_friend_veto:
+            # Test-only ablation: remove just the new guard from an independent copy.
+            assert name == "ku_friend_list_open" and extra_guards == [FRIEND_VETO]
+            extra_guards.pop(0)
         alias = target["res"]
         rng = np.random.default_rng(901)
         patches = {key: rng.integers(20, 230, size=shape, dtype=np.uint8) for key, shape in (
-            (alias, (30, 40, 3)), ("OWNER", (11, 13, 3)), ("VETO", (13, 17, 3)))}
+            (alias, (30, 40, 3)), ("OWNER", (11, 13, 3)), ("VETO", (13, 17, 3)),
+            (ENTER, (17, 19, 3)))}
         resources = {}
         for key, patch in patches.items():
-            path = tmp_path / ("TARGET.png" if key == alias else key + ".png")
+            path = tmp_path / ("TARGET.png" if key == alias else key.rsplit("::", 1)[-1] + ".png")
             assert cv2.imwrite(str(path), patch)
             resources[key] = {"type": "image", "path": str(path), "threshold": .999,
                               "roi": [300, 180, 800, 450] if key == alias else [0, 0, 180, 100]}
@@ -265,6 +334,8 @@ def leaf_case(tmp_path, fragments, monkeypatch):
                 frame[20:31, 20:33] = patches["OWNER"]
             if index == 1 and changed == "veto":
                 frame[40:53, 60:77] = patches["VETO"]
+            if index == 1 and changed == "enter_realm":
+                frame[60:77, 100:119] = patches[ENTER]
             if not (index == 1 and changed == "target"):
                 patch = cv2.resize(patches[alias], fresh_size) if index else patches[alias]
                 x, y = (880, 380) if index else (400, 270)
@@ -288,11 +359,13 @@ def leaf_case(tmp_path, fragments, monkeypatch):
         raw = {"format": 1, "name": "single-foster-navigation-leaf", "resources": [],
                "inline_resources": resources, "vars": {"phase": "ready"}, "loop_delay_ms": 0,
                "states": [{"id": name, "when": {"all": [
-                   {"expr": "phase == 'ready'"}, {"res": "OWNER"}, {"not": {"res": "VETO"}}, target]},
+                   {"expr": "phase == 'ready'"}, {"res": "OWNER"}, {"not": {"res": "VETO"}},
+                   target, *extra_guards]},
                    "do": [copy.deepcopy(compiled["do"][0]), {"stop": "single synthetic leaf finished"}]}]}
         runner = Runner(load_workflow(raw), controller, clock=FakeClock(.01), max_seconds=2)
         return SimpleNamespace(runner=runner, controller=controller, commands=commands, legacy=legacy,
-                               screens=screens, waits=waits, backend_waits=backend_waits, size=fresh_size)
+                               screens=screens, waits=waits, backend_waits=backend_waits, size=fresh_size,
+                               frames=frames, target=target, extra_guards=extra_guards)
     return build
 
 
@@ -328,6 +401,38 @@ def test_lost_fresh_target_or_identity_veto_produces_zero_input(
     assert result.actions == 0 and case.screens == [1, 2]
     assert case.commands == case.legacy == case.controller.ops == lower_samples == []
     assert case.waits == case.backend_waits == []
+
+
+@pytest.mark.parametrize("omit_veto", [False, True], ids=["guarded-zero-input", "ablation-background-click"])
+def test_friend_enter_veto_is_necessary_when_fresh_owner_and_add_still_match(
+        leaf_case, fragments, no_common_sampling, lower_samples, omit_veto):
+    original = copy.deepcopy(state(fragments.source, "ku_friend_list_open"))
+    assert original["when"]["all"][3:] == [FRIEND_VETO]
+    case = leaf_case("ku_friend_list_open", changed="enter_realm", omit_friend_veto=omit_veto)
+    assert case.extra_guards == ([] if omit_veto else [FRIEND_VETO])
+    # Real matching, identical seeded frames in both cases; no invented match bools.
+    assert not case.runner._match({"res": ENTER}, case.frames[0])
+    for condition in ({"res": "OWNER"}, case.target, {"res": ENTER}):
+        assert case.runner._match(condition, case.frames[1])
+    assert not case.runner._match({"res": "VETO"}, case.frames[1])
+    result = case.runner.run()
+    assert case.screens == [1, 2] and case.legacy == []
+    if omit_veto:
+        # Counterfactual only: without this guard the unchanged background ADD is clickable.
+        assert result.status == "success" and result.actions == 1, result.summary()
+        assert case.commands == [["shell", "input", "tap", 880, 380]]
+        assert lower_samples == [(0, 40, 3), (0, 30, 3)]
+        assert case.controller.ops == [{
+            "op": "click", "oas_source": IMAGE, "rect": [880, 380, 920, 410],
+            "point": [880, 380], "command_kind": "input tap", "duration_encoded": False,
+            "business_delay_ms": 0, "observe": False}]
+        assert case.waits == [] and case.backend_waits == [.05]
+    else:
+        assert result.status == "failed" and result.failure_kind == "recognition", result.summary()
+        assert result.actions == 0
+        assert case.commands == case.controller.ops == lower_samples == []
+        assert case.waits == case.backend_waits == []
+    assert state(fragments.source, "ku_friend_list_open") == original
 
 
 @pytest.mark.parametrize("name,threshold", [("ku_enter_growth", .6), ("ku_friend_list_open", .8)])

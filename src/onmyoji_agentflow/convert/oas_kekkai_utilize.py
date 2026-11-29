@@ -555,6 +555,9 @@ def _bind_foster_navigation_source(raw, source, resources):
             raise ValueError("foster navigation binding structure mismatch: " + state_id)
         replacement = copy.deepcopy(matches[0])
         replacement["when"]["all"][-1] = new_target
+        # An open friend list can leave the background ADD and growth markers visible.
+        if name == "I_UTILIZE_ADD":
+            replacement["when"]["all"].append({"not": {"res": "KekkaiUtilize::I_U_ENTER_REALM"}})
         replacement["do"][0] = {"click_found": True, "use_match_size": True, "recheck": True,
                                  "delay": 0, "oas_source": {"backend": "adb", "target": "rule_image"}}
         replacements.append((matches[0], replacement))
