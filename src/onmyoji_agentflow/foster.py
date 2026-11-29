@@ -49,6 +49,80 @@ def read_countdown(text: str | None) -> int | None:
     return hours * 3600 + minutes * 60 + seconds
 
 
+def _load_star_variants(template_dir):
+    """Validate an explicitly selected v1 bank; return no partially loaded bank."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    import cv2
+    import numpy as np
+
+    sources = {
+        3: (25, 6124, "86737913cd94e3fd6e912cd1d5a213e927f5b0246b5fa9cd94bc75787bc88fbb"),
+        4: (25, 6136, "09bc688e3beb0e8a408780e70c93d608625af137d79d53bed4fc665e76ab4b82"),
+        5: (26, 6418, "c90f5405713a771340c0a0253737eb39573d410f4641ba8887c29f57405ab463"),
+        6: (27, 6611, "535b126a9581e69e8ebc4706ad6f97a7add5198d9333bf1cd284dac10ce8aec7"),
+    }
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate star manifest key")
+            result[key] = value
+        return result
+
+    root = Path(template_dir).resolve(strict=True)
+    manifest = root / "star_variants.json"
+    if manifest.is_symlink() or manifest.resolve(strict=True).parent != root:
+        raise ValueError("star manifest must be local")
+    payload = manifest.read_bytes()
+    if len(payload) > 65536:
+        raise ValueError("star manifest too large")
+    bank = json.loads(payload.decode("utf-8"), object_pairs_hook=unique)
+    if (not isinstance(bank, dict) or set(bank) != {"version", "templates"}
+            or type(bank["version"]) is not int or bank["version"] != 1):
+        raise ValueError("unsupported star manifest")
+    entries = bank["templates"]
+    if not isinstance(entries, list) or not 4 <= len(entries) <= 64:
+        raise ValueError("invalid star template count")
+    templates, names, originals = [], set(), set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"file", "level", "rect_xywh", "bytes", "sha256"}:
+            raise ValueError("invalid star template record")
+        name, level = entry["file"], entry["level"]
+        if (not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*\.png", name)
+                or type(level) is not int or level not in sources or name.casefold() in names):
+            raise ValueError("invalid star template name or level")
+        height, source_bytes, source_sha = sources[level]
+        rect = entry["rect_xywh"]
+        if (not isinstance(rect, list) or any(type(value) is not int for value in rect)
+                or rect != [*STAR_ORIGINS[level], 100, height]
+                or type(entry["bytes"]) is not int or not 0 < entry["bytes"] <= 1048576
+                or not isinstance(entry["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            raise ValueError("invalid star template geometry or digest")
+        names.add(name.casefold())
+        path = root / name
+        if path.is_symlink() or path.resolve(strict=True).parent != root:
+            raise ValueError("star template must be local")
+        blob = path.read_bytes()
+        if (len(blob) != entry["bytes"] or hashlib.sha256(blob).hexdigest() != entry["sha256"]
+                or not blob.startswith(b"\x89PNG\r\n\x1a\n")):
+            raise ValueError("star template bytes differ")
+        image = cv2.imdecode(np.frombuffer(blob, np.uint8), cv2.IMREAD_UNCHANGED)
+        if (image is None or image.shape != (height, 100, 3) or image.dtype != np.uint8
+                or not np.any(np.ptp(image, axis=(0, 1)))):
+            raise ValueError("invalid star template pixels")
+        if name == f"utilize_u_big_{level}.png":
+            if (entry["bytes"], entry["sha256"]) != (source_bytes, source_sha):
+                raise ValueError("original star template changed")
+            originals.add(level)
+        templates.append((level, image))
+    if originals != set(sources):
+        raise ValueError("all four original star templates are required")
+    return tuple(templates)
+
 def _read_star_template(frame, template_dir):
     from pathlib import Path
 
@@ -57,6 +131,23 @@ def _read_star_template(frame, template_dir):
 
     if frame.shape[:2] != (720, 1280):
         return None
+    manifest = Path(template_dir) / "star_variants.json"
+    if manifest.exists() or manifest.is_symlink():
+        try:
+            level_scores = {}
+            for level, template in _load_star_variants(template_dir):
+                x, y = STAR_ORIGINS[level]
+                h, w = template.shape[:2]
+                crop = frame[y - 2:y + h + 2, x - 2:x + w + 2]
+                scores = cv2.matchTemplate(crop, template, cv2.TM_CCOEFF_NORMED)
+                if scores.shape != (5, 5) or not np.isfinite(scores).all():
+                    return None
+                score = float(cv2.minMaxLoc(scores)[1])
+                level_scores[level] = max(level_scores.get(level, -1.0), score)
+            matches = sorted(((score, level) for level, score in level_scores.items()), reverse=True)
+            return matches[0][1] if matches[0][0] >= 0.85 and matches[0][0] - matches[1][0] >= 0.04 else None
+        except (OSError, ValueError, TypeError, RuntimeError, cv2.error):
+            return None
     matches = []
     for level, (x, y) in STAR_ORIGINS.items():
         path = Path(template_dir) / f"utilize_u_big_{level}.png"
