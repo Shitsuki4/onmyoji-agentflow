@@ -23,8 +23,6 @@ class Plans:
         rows = []
         runner = Marathon(self.app, instance, plan, self.app.cfg.home / "marathon" / "preview",
                           prepare_output=False)
-        now = runner.clock()
-        oas_due_times = self.app.store.oas_due_times(runner.account) if runner.ledger else {}
         programs = {row["entry_id"]: row for row in self.app.programs.list()}
         for item in plan["items"]:
             row = copy.deepcopy(item)
@@ -42,39 +40,19 @@ class Plans:
                     rows.append(row)
                     continue
                 if params is None:
-                    index = plan["items"].index(item)
-                    next_at = max(
-                        runner.next_ok.get(index, 0),
-                        row["checkpoint"].get("next_at", 0),
-                        oas_due_times.get(item["workflow"], 0),
-                    )
-                    waiting_reasons = ("等待持久间隔：", "等待 OAS 下次运行时间：")
-                    if next_at > now and reason.startswith(waiting_reasons):
-                        row.update(status="waiting", reason=reason, next_at=next_at)
-                    else:
-                        row.update(status="blocked", reason=reason)
+                    row.update(status="blocked", reason=reason)
                     rows.append(row)
                     continue
                 row["params"] = workflow.validate_params(params)
                 row["status"] = "ready"
                 index = plan["items"].index(item)
-                checkpoint = runner._checkpoint(item)
-                next_at = max(
-                    runner.next_ok.get(index, 0),
-                    checkpoint.get("next_at", 0),
-                    oas_due_times.get(item["workflow"], 0),
-                )
-                if next_at > now:
-                    row.update(status="waiting", reason="计划项仍在持久冷却期", next_at=next_at)
+                if runner.next_ok.get(index, 0) > time.time():
+                    row.update(status="waiting", reason="计划项仍在持久冷却期", next_at=runner.next_ok[index])
                 if item.get("goal"):
                     tasks = [task for task in self.app.ledger.snapshot(item.get("scope", "daily"))
-                             if now - task["updated"] < 900]
+                             if time.time() - task["updated"] < 900]
                     gap = remaining_task(tasks, item["goal"])
-                    row["remaining"] = gap
-                    if gap == 0:
-                        row.update(status="done", reason="游戏目标已经达到")
-                    elif gap is None and row["status"] == "ready":
-                        row.update(status="unknown", reason="未读取到近期游戏任务进度")
+                    row.update(remaining=gap, status="unknown" if gap is None else "done" if gap == 0 else "ready")
                 if item.get("profile"):
                     profile = self.app.cfg.get("game", {}).get("profiles", {}).get(item["profile"], {})
                     if not profile.get("verified") or not profile.get("evidence"):
