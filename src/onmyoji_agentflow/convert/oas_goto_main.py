@@ -22,7 +22,7 @@ PINS = {
 
 
 def compile_goto_main_candidate(source_root, resource_dir, *, calibrations=None, courtyard_costume=0,
-                                oas_source_login_red_close=False):
+                                oas_source_login_red_close=False, soul_overflow=None):
     """Lower GotoMain's entry and retain unresolved navigation branches."""
     if type(oas_source_login_red_close) is not bool:
         raise ValueError("oas_source_login_red_close must be a strict bool")
@@ -36,7 +36,7 @@ def compile_goto_main_candidate(source_root, resource_dir, *, calibrations=None,
     # GeneralBattle field is None, which takes the fresh default-config arm.
     packet = compile_navigation_family(source_root, resource_dir, prefix="gm_nav",
         destination="page_main", battle_config="default", android_login=True, calibrations=calibrations,
-        oas_source_login_red_close=oas_source_login_red_close)
+        oas_source_login_red_close=oas_source_login_red_close, soul_overflow=soul_overflow)
     raw = packet["workflow"]
     raw["name"], raw["title"] = "oas_goto_main_natively_staged", "返回庭院"
     drive = next(state for state in raw["states"] if state["id"] == "gm_nav_drive")
