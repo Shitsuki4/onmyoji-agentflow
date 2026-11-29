@@ -380,6 +380,10 @@ def selected_friend(frame, rows):
             wall_top, wall_bottom, center = top + 2, int(border) - 8, border - row_height / 2
         else:
             return _selected_friend_occluded_border(frame, rows, bands)
+        # A clipped edge can leave an inverted/empty or too-short wall.
+        # Reject before cvtColor; do not clamp or invent a selected row.
+        if not (top <= wall_top < wall_bottom <= bottom) or wall_bottom - wall_top < 20:
+            return None
         wall = cv2.cvtColor(frame[wall_top:wall_bottom, 206:222], cv2.COLOR_BGR2HSV)
         if wall.shape[0] < 20:
             return None
