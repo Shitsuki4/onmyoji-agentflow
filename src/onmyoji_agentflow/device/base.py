@@ -12,6 +12,8 @@ from abc import ABC, abstractmethod
 import numpy as np
 
 from ..log import logger
+from ..source_click import (resolve_oas_source, sample_oas_point, validate_oas_delay,
+                            validate_oas_rect)
 from ..source_swipe import (bezier_shell_wait_ms, resolve_bezier_shell, sample_bezier_shell,
                             validate_source_rect)
 from .humanize import (HumanizeConfig, after_delay_ms, pick_point, press_ms, resolve_assttyys_seed,
@@ -40,6 +42,10 @@ class Device(ABC):
 
     @abstractmethod
     def tap(self, x: int, y: int, press_ms: int = 40) -> None: ...
+
+    def oas_click_adb(self, x: int, y: int) -> None:
+        """Ordinary OAS ADB tap; unsupported backends must not use legacy tap."""
+        raise NotImplementedError("backend has no explicit OAS ADB click capability")
 
     def assttyys_press(self, x: int, y: int, press_ms: int) -> None:
         """Send one duration-preserving assttyys press; real backends must opt in."""
@@ -88,6 +94,7 @@ class Controller:
         self.sleep = sleep
         self.ops: list[dict] = []  # every operation, for replay / audit
         self.raw_size: tuple[int, int] = (DEV_W, DEV_H)   # size of the last screenshot from the device
+        self._raw_size_observed = False  # opt-in source clicks require an actual native frame
         self._warned: set[str] = set()
 
     def screenshot(self) -> np.ndarray:
@@ -102,6 +109,7 @@ class Controller:
         img = self.device.screenshot()
         h, w = img.shape[:2]
         self.raw_size = (w, h)
+        self._raw_size_observed = True
         if (w, h) == (DEV_W, DEV_H):
             return img
         import cv2
@@ -139,6 +147,29 @@ class Controller:
             logger.warning("assttyys seed source=unknown; legacy device_id/serial fallback; not authenticated")
         else:
             logger.info("assttyys seed source=%s; user supplied, not authenticated", source)
+
+    def oas_click(self, rect, source, *, delay_ms=0) -> tuple[int, int]:
+        """Opt-in native OAS tap; no press sampling, scaling or common jitter."""
+        target = resolve_oas_source(source)
+        validate_oas_delay(delay_ms)
+        validate_oas_rect(rect)
+        if self.hcfg.style != "oas":
+            raise ValueError("oas_source requires oas style")
+        if not self._raw_size_observed or self.raw_size != (DEV_W, DEV_H):
+            raise ValueError("oas_source requires an observed native 1280x720 frame")
+        primitive = getattr(self.device, "oas_click_adb", None)
+        if (not callable(primitive) or
+                getattr(type(self.device), "oas_click_adb", None) is Device.oas_click_adb):
+            raise NotImplementedError("backend has no explicit OAS ADB click capability")
+        x, y = sample_oas_point(rect, target)
+        self.ops.append({"op": "click", "oas_source": dict(source), "rect": list(rect),
+                         "point": [x, y], "command_kind": "input tap", "duration_encoded": False,
+                         "business_delay_ms": delay_ms, "observe": self.observe})
+        if not self.observe:
+            primitive(x, y)
+        if delay_ms:
+            self.sleep(delay_ms / 1000)
+        return x, y
 
     def click(self, rect, delay_ms: int = 500, press_hint: int | None = None) -> tuple[int, int]:
         self._check_assttyys_seed()

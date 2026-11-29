@@ -6,6 +6,7 @@ import os
 import cv2
 import numpy as np
 
+from ..source_click import validate_oas_point
 from .base import Device, validate_press_ms
 
 
@@ -39,6 +40,13 @@ class ReplayDevice(Device):
         if not self.advance_on_input:
             self._advance()
         return frame.copy()
+
+    def oas_click_adb(self, x: int, y: int) -> None:
+        """Record a simulated source tap; no hardware timing claim or legacy fallback."""
+        validate_oas_point(x, y)
+        self.inputs.append(("oas_click_adb", x, y))
+        if self.advance_on_input:
+            self._advance()
 
     def tap(self, x, y, press_ms=40):
         self.inputs.append(("tap", x, y))

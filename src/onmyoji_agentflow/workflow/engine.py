@@ -27,6 +27,7 @@ import numpy as np
 
 from ..errors import BudgetExceeded, ConfirmationDenied, DeviceError, RunFailure, WorkflowError
 from ..log import logger
+from ..source_click import validate_oas_action
 from ..vision.colors import color_score, compare_colors, find_multi_color, mean_rgb_similar
 from ..vision.template import match_template
 from .expr import evaluate
@@ -733,9 +734,21 @@ class Runner:
             self.after_input(state, action, self.vars)
         return None
 
+    def _oas_or_legacy_click(self, rect, action, delay):
+        if "oas_source" in action:
+            return self.ctl.oas_click(rect, action["oas_source"], delay_ms=delay)
+        return self.ctl.click(rect, delay, action.get("press_ms"))
+
     def _do(self, st: dict, action: dict) -> str | None:
         """Run one action. Returns 'stop' / 'fail:<reason>' to end the run."""
-        delay = int(action.get("delay", 500))
+        if "oas_source" in action:
+            try:
+                validate_oas_action(action)
+            except ValueError as error:
+                raise WorkflowError(f"state {st['id']}: {error}") from None
+            delay = action.get("delay", 0)  # explicit business wait, never the legacy default
+        else:
+            delay = int(action.get("delay", 500))
         if action.get("first") and self._repeat_count > 1:
             return None  # ``first: true`` actions run only on the first tick of a visit
         boundary = self._action_boundary(input_action=False)
@@ -746,8 +759,7 @@ class Runner:
                                                                  action.get("press_ms")))
         elif "click" in action:
             target = self._rect(action["click"])
-            return self._input(st, action, lambda: self.ctl.click(target, delay,
-                                                                 action.get("press_ms")))
+            return self._input(st, action, lambda: self._oas_or_legacy_click(target, action, delay))
         elif "click_found" in action:
             if self._found is None:
                 raise WorkflowError(f"state {st['id']}: click_found 前没有 find/image 条件命中")
@@ -766,7 +778,7 @@ class Runner:
                     from ..vision.regions import project_region
                     px, py, width, height = project_region(self._found_box, action["projected_rect"], self._frame)
                     target = [px, py, px + width, py + height]
-                elif action.get("use_match_size"):
+                elif action.get("use_match_size") or "oas_source" in action:
                     if self._found_box is None:
                         raise WorkflowError("use_match_size 需要当前命中的图片区域")
                     bx, by, width, height = self._found_box
@@ -776,7 +788,7 @@ class Runner:
                     target = [bx, by, bx + width, by + height]
                 else:
                     target = [x + ox1, y + oy1, x + ox2, y + oy2]
-            end = self._input(st, action, lambda: self.ctl.click(target, delay, action.get("press_ms")),
+            end = self._input(st, action, lambda: self._oas_or_legacy_click(target, action, delay),
                               prepare=prepare_found)
             if end is None and "point_vars" in action:
                 self.vars.update(zip(action["point_vars"], point))

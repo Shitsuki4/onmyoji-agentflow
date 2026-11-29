@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..errors import WorkflowError
+from ..source_click import validate_oas_action, validate_oas_rect
 from ..source_swipe import resolve_bezier_shell
 from ..yamlio import dump_yaml, load_yaml
 from .expr import compile_expr, names_in
@@ -592,6 +593,18 @@ def validate_action(a, resources: dict, variables: set, where: str):
     if not isinstance(a, dict) or len(set(a) & ACTION_KEYS) != 1:
         raise WorkflowError(f"{where}: 动作必须恰好是 {sorted(ACTION_KEYS)} 之一")
     key = next(iter(set(a) & ACTION_KEYS))
+    if "oas_source" in a:
+        try:
+            validate_oas_action(a)
+            if key == "click":
+                value = a[key]
+                if isinstance(value, str):
+                    if value in resources and "rect" in resources[value]:
+                        validate_oas_rect(resources[value]["rect"])
+                elif not isinstance(value, dict):
+                    validate_oas_rect(value)
+        except ValueError as error:
+            raise WorkflowError(f"{where}: {error}") from None
     if "assttyys_source" in a:
         if key != "swipe":
             raise WorkflowError(f"{where}: assttyys_source is only valid on swipe actions")
@@ -936,6 +949,8 @@ def validate(raw: dict, resources: dict) -> None:
                 if (not _requires_match_anchor(st["when"], resources) or
                         any(n not in (raw.get("vars") or {}) for n in a["capture_region"]["vars"])):
                     raise WorkflowError(f"{where}: capture_region 需要必选的正向区域证据和 vars 中声明的输出")
+            if "oas_source" in a and "click_found" in a and not _requires_match_anchor(st["when"], resources):
+                raise WorkflowError(f"{where}: oas_source click_found requires a positive fresh match box")
             if "projected_rect" in a and ("click_found" not in a or
                     not _requires_match_anchor(st["when"], resources)):
                 raise WorkflowError(f"{where}: projected_rect 需要当前画面的匹配框")
