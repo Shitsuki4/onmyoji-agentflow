@@ -19,6 +19,7 @@ import numpy as np
 
 from ..errors import DeviceError
 from ..log import logger
+from ..source_click import validate_oas_point
 from .base import Device, validate_press_ms
 
 ONMYOJI_PACKAGE = "com.netease.onmyoji"
@@ -108,6 +109,14 @@ class AdbDevice(Device):
         if img is None:
             raise DeviceError("cannot load screenshot")
         return img
+
+    def oas_click_adb(self, x: int, y: int) -> None:
+        """U module/device/method/adb.py:186-191; no duration or retry."""
+        validate_oas_point(x, y)
+        start = time.time()
+        self._run(["shell", "input", "tap", x, y])
+        if time.time() - start <= 0.05:
+            time.sleep(0.05)
 
     def tap(self, x: int, y: int, press_ms: int = 40) -> None:
         start = time.time()

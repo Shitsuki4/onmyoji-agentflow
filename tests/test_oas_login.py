@@ -1371,3 +1371,206 @@ def test_login_returns_through_navigation_and_parent_reconfirms_destination(logi
     assert result.variables[returned] and result.variables["active"] == "" and result.variables["done"] == 1
     assert result.history[-1][1] == "parent_done"
     assert not device.inputs
+
+
+@pytest.fixture
+def overflow(harvest, fixed_assets):
+    """Caller-bound SYNTHETIC dialog body; no claim about a real overflow UI."""
+    upstream, resources = fixed_assets
+    alias = "CallerConfirmedOverflow::SYNTHETIC_TEST_ONLY"
+    raw = compile_login_harvest(upstream, resources / "upstream/oas", soul_overflow={
+        "purpose": "soul_overflow", "context": {"res": alias}, "category": "分解",
+        "detail": "SYNTHETIC TEST ONLY: caller reviewed this test disposition",
+        "evidence_ref": "synthetic:test_oas_login:overflow",
+    })
+    # Similarity is a percentage; 100 requires the exact synthetic sentinel.
+    raw["inline_resources"] = {alias: {
+        "type": "colors", "points": [[9, 9, "#dc143c"]], "similarity": 100.0,
+    }}
+    return load_workflow(raw, [resources])
+
+
+def overflow_frame(screen, *markers, identified=True):
+    image = screen(*markers)
+    if identified:
+        image[9, 9] = (60, 20, 220)
+    return image
+
+
+def test_overflow_requires_binding_and_retains_source_obligation(harvest, overflow, screen):
+    frame = overflow_frame(screen, "I_UI_CONFIRM_SAMLL", "I_HARVEST_AP", "I_UI_REWARD")
+    result, inputs = run(harvest, [frame], params={"soul_overflow_purpose": "soul_overflow"},
+                         confirm=lambda *_: pytest.fail("unbound dialog must not request approval"))
+    assert result.status == "failed" and visited(result)[-1] == "soul_overflow"
+    assert not inputs and result.variables["oas_harvest_skip_default"] is False
+    assert any(item["id"] == "oas_harvest_soul_overflow" and item["blocking"]
+               for item in overflow.raw["harvest_contract"]["source_obligations"])
+    state = next(st for st in overflow.raw["states"] if st["id"] == "oas_harvest_confirm_soul_overflow")
+    assert state["do"][0]["confirm"] == "分解"
+    assert "purpose=soul_overflow" in state["do"][0]["detail"]
+    assert next(action for action in state["do"] if action.get("click_found"))["recheck"] is True
+
+
+@pytest.mark.parametrize("purpose", ["", "purchase", "zidu", "illustration"])
+def test_overflow_wrong_purpose_never_requests_confirmation_or_clicks(overflow, screen, purpose):
+    result, inputs = run(overflow, [overflow_frame(screen, "I_UI_CONFIRM_SAMLL", "I_HARVEST_AP")],
+                         params={"soul_overflow_purpose": purpose},
+                         confirm=lambda *_: pytest.fail("wrong purpose must stay blocked"))
+    assert result.status == "failed" and visited(result)[-1] == "soul_overflow"
+    assert not inputs and result.variables["oas_harvest_skip_default"] is False
+
+
+@pytest.mark.parametrize("other", ["unidentified", "purchase", "illustration", "zidu"])
+def test_overflow_unrelated_dialog_is_zero_input_even_over_rewards(overflow, screen, other):
+    # Labels describe synthetic negative cases, NOT invented real OCR text.
+    markers = ["I_UI_CONFIRM_SAMLL", "I_UI_REWARD", "I_HARVEST_AP"]
+    if other == "zidu":
+        markers.append("I_HARVEST_ZIDU")
+    frame = overflow_frame(screen, *markers, identified=other == "zidu")
+    result, inputs = run(overflow, [frame], params={"soul_overflow_purpose": "soul_overflow"},
+                         confirm=lambda *_: pytest.fail("unrelated dialog must stay blocked"))
+    assert result.status == "failed" and visited(result)[-1] == "soul_overflow"
+    assert not inputs and result.variables["oas_harvest_skip_default"] is False
+
+
+@pytest.mark.parametrize("confirmation", [None, False])
+def test_overflow_missing_or_denied_confirmation_has_no_input(overflow, screen, confirmation):
+    callback = None if confirmation is None else lambda *_: False
+    result, inputs = run(overflow, [overflow_frame(screen, "I_UI_CONFIRM_SAMLL")],
+                         params={"soul_overflow_purpose": "soul_overflow"}, confirm=callback)
+    assert result.failure_kind == "confirm_denied"
+    assert not inputs and result.variables["oas_harvest_skip_default"] is False
+    assert result.variables["oas_harvest_idle_since"] == -1
+
+
+def test_overflow_suppresses_only_mail_and_selectable_soul_and_returns(overflow, screen):
+    behind = ("I_HARVEST_MAIL", "I_HARVEST_SOUL_1")
+    approvals = []
+    frames = [overflow_frame(screen, "I_UI_CONFIRM_SAMLL"),
+              screen(*behind, "I_UI_REWARD"), screen(*behind, "I_HARVEST_AP"),
+              screen(*behind, "I_HARVEST_GUILD_REWARD"), screen(*behind, "I_LOGIN_RED_CLOSE"),
+              screen(*behind)]
+    result, inputs = run(overflow, frames, use_inputs=True, params={
+        "soul_overflow_purpose": "soul_overflow", "enable_courtyard_affairs": False,
+    }, confirm=lambda category, detail: approvals.append((category, detail)) or True)
+    names = visited(result)
+    assert result.status == "success" and result.business_result == "unknown"
+    assert result.variables["oas_harvest_skip_default"] is True
+    assert result.variables["oas_harvest_returned"] is True
+    assert len(inputs) == 5 and len(approvals) == 1
+    assert approvals[0][0] == "分解" and "purpose=soul_overflow" in approvals[0][1]
+    assert "visit_mail" not in names and "select_soul" not in names
+    assert {"harvest_reward", "ap", "guild_reward", "harvest_red_close", "idle_complete", "returned"} <= set(names)
+    assert names.index("ap") < names.index("harvest_red_close") < names.index("idle_complete")
+
+
+def test_overflow_new_harvest_does_not_inherit_skip_default(overflow, screen):
+    first, _ = run(overflow, [overflow_frame(screen, "I_UI_CONFIRM_SAMLL"), screen()], use_inputs=True,
+                   params={"soul_overflow_purpose": "soul_overflow", "enable_courtyard_affairs": False},
+                   confirm=lambda *_: True)
+    assert first.variables["oas_harvest_skip_default"] is True
+    second, inputs = run(overflow, [screen("I_HARVEST_MAIL"), screen("I_READ_ALL_MAIL"), screen()],
+                         use_inputs=True, params={"enable_courtyard_affairs": False})
+    assert second.status == "success" and "visit_mail" in visited(second)
+    assert len(inputs) == 2 and second.variables["oas_harvest_skip_default"] is False
+    assert first.variables["oas_harvest_skip_default"] is True
+
+
+def test_overflow_android_start_harvest_explicitly_resets_local_flag(login, screen):
+    result, inputs = run(login, [screen()], params={"enable_mail": False, "enable_courtyard_affairs": False},
+                         initial={"oas_login_phase": "after_login", "oas_login_skip_default": True})
+    assert result.status == "success" and not inputs
+    assert "start_harvest" in visited(result) and result.variables["oas_login_skip_default"] is False
+
+
+@pytest.mark.parametrize("changed", ["body", "button", "zidu"])
+def test_overflow_rechecks_after_confirmation_without_stale_click_or_flag(overflow, screen, changed):
+    before = overflow_frame(screen, "I_UI_CONFIRM_SAMLL")
+    after = overflow_frame(screen, *(() if changed == "button" else ("I_UI_CONFIRM_SAMLL",)),
+                           identified=changed != "body")
+    if changed == "zidu":
+        after = overflow_frame(screen, "I_UI_CONFIRM_SAMLL", "I_HARVEST_ZIDU")
+    device = ReplayDevice([before, after], advance_on_input=True)
+    approvals = []
+
+    def approve(category, detail):
+        assert not device.inputs and runner.vars["oas_harvest_skip_default"] is False
+        approvals.append((category, detail))
+        device.index = 1  # Frame changes during the pending/user-confirmation window.
+        return True
+
+    runner = engine.Runner(overflow, Controller(device, sleep=lambda _: None),
+                           {"soul_overflow_purpose": "soul_overflow"}, confirm=approve, clock=FakeClock(.05))
+    result = runner.run()
+    assert result.failure_kind == "recognition" and len(approvals) == 1
+    assert not device.inputs and result.actions == 0
+    assert result.variables["oas_harvest_skip_default"] is False
+    assert result.variables["oas_harvest_idle_since"] == -1
+
+
+def test_overflow_dispatch_error_does_not_set_skip_default(overflow, screen):
+    class FailedTap(ReplayDevice):
+        def tap(self, x, y, press_ms=40):
+            raise DeviceError("synthetic dispatch failure")
+
+    device = FailedTap([overflow_frame(screen, "I_UI_CONFIRM_SAMLL")], advance_on_input=True)
+    runner = engine.Runner(overflow, Controller(device, sleep=lambda _: None),
+                           {"soul_overflow_purpose": "soul_overflow"}, confirm=lambda *_: True,
+                           clock=FakeClock(.05))
+    result = runner.run()
+    assert result.status == "failed" and not device.inputs
+    assert result.variables["oas_harvest_skip_default"] is False
+
+
+def test_overflow_callback_resets_old_flag_and_returns_to_parent(overflow, screen):
+    body = copy.deepcopy(overflow.raw)
+    returned = body["harvest_contract"]["result_var"]
+    flag = "oas_harvest_skip_default"
+    raw = {
+        "format": 1, "name": "overflow-parent", "resources": [], "vars": {"active": "", "done": 0},
+        "inline_resources": overflow.resources,
+        # The embedded callback states use the harvested fragment's real runtime limits.
+        "limits": copy.deepcopy(body["limits"]),
+        "navigation": {"format": 1, "call_active_var": "active", "links": [], "pages": {
+            "entry": {"when": {"colors": [[3, 3, "#ff0000"]]},
+                      "hooks": {"enter_success": [{"invoke": "harvest"}]}},
+            "main": {"when": {"colors": [[3, 3, "#ffffff"]]}},
+        }},
+        "states": [
+            {"id": "parent_done", "when": {"expr": "done == 1"}, "do": [{"stop": "arrived"}]},
+            {"id": "drive", "when": {"expr": "True"},
+             "do": [{"navigate": {"destination": "main", "done_var": "done"}}]},
+        ], "loop_delay_ms": 0,
+    }
+    _bind_body(raw, body, "harvest", returned)
+    raw["resources"] = []
+    entry = screen()
+    entry[3, 3] = (0, 0, 255)
+    modal = overflow_frame(screen, "I_UI_CONFIRM_SAMLL")
+    main = screen()
+    main[3, 3] = (255, 255, 255)
+
+    class CallbackReplay(ReplayDevice):
+        def screenshot(self):
+            if runner.vars.get("active"):
+                self.index = 2 if runner.vars[flag] else 1
+            else:
+                self.index = 2 if runner.vars.get(returned) else 0
+            return super().screenshot()
+
+    device = CallbackReplay([entry, modal, main], advance_on_input=True)
+    approved_from = []
+
+    def approve(category, detail):
+        approved_from.append(runner.vars[flag])
+        return True
+
+    runner = engine.Runner(load_workflow(raw), Controller(device, sleep=lambda _: None),
+                           {"soul_overflow_purpose": "soul_overflow", "enable_courtyard_affairs": False},
+                           initial_vars={flag: True}, confirm=approve, clock=FakeClock(.05), max_seconds=30)
+    result = runner.run()
+    assert result.status == "success", result.summary()
+    assert approved_from == [False]  # _bind_body locals reset before the new invocation.
+    assert len(device.inputs) == 1 and result.variables[flag] is True
+    assert result.variables[returned] is True and result.variables["active"] == ""
+    assert result.variables["done"] == 1 and result.history[-1][1] == "parent_done"
