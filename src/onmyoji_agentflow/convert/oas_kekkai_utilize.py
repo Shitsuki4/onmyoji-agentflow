@@ -52,10 +52,15 @@ def _verify_sources(source, pins):
             raise ValueError(f"KekkaiUtilize source fingerprint mismatch: {path}")
 
 
-def compile_kekkai_foster_check(source_root, resource_dir, *, calibrations=None):
-    """Extract the foster branch up to the selection or scheduling boundary."""
+def compile_kekkai_foster_check(source_root, resource_dir, *, calibrations=None,
+                               oas_source_foster_navigation=False):
+    """Extract the foster branch; optionally bind only two source input leaves."""
+    if type(oas_source_foster_navigation) is not bool:
+        raise ValueError("oas_source_foster_navigation must be a strict bool")
     source, resources = Path(source_root), Path(resource_dir)
     _verify_sources(source, PINS)
+    if oas_source_foster_navigation:
+        _verify_sources(source, EXPECTED_FOSTER_ENTER_SOURCE_SHA256)
 
     packet = compile_navigation_family(source, resources, prefix="ku_nav", destination="page_guild",
                                         battle_config="default", android_login=True, calibrations=calibrations)
@@ -129,6 +134,8 @@ def compile_kekkai_foster_check(source_root, resource_dir, *, calibrations=None)
         "outputs": {"seconds": "ku_seconds", "schedule_delay": "ku_next_delay_seconds",
                     "observed_elapsed_ms": "ku_checked_at_ms"},
         "original_task_complete": False, "source_obligations": obligations}
+    if oas_source_foster_navigation:
+        _bind_foster_navigation_source(raw, source, resources)
     load_workflow(raw, [resources.parent.parent])
     return raw
 
@@ -350,20 +357,30 @@ def compile_kekkai_guild_harvest(source_root, resource_dir, *, calibrations=None
 
 def compile_kekkai_occupied_candidate(source_root, resource_dir, *, calibrations=None,
                                      scan_friends=False, retry_empty_friends=False, inspect_friend_realm=False,
-                                     place_friend_unit=False, oas_source_foster_enter=False):
+                                     place_friend_unit=False, oas_source_foster_enter=False,
+                                     oas_source_foster_navigation=False):
     """Compose the occupied or disabled foster path through the scheduled exit.
 
     oas_source_foster_enter binds only one successful ranked ENTER input, not
     the selector's other clicks/swipes or the source's retry loop.
+    oas_source_foster_navigation binds only the growth/add input leaves; source
+    repeat intervals remain an explicit gap, not post-input business waits.
     """
     if type(oas_source_foster_enter) is not bool:
         raise ValueError("oas_source_foster_enter must be a strict bool")
+    if type(oas_source_foster_navigation) is not bool:
+        raise ValueError("oas_source_foster_navigation must be a strict bool")
     if oas_source_foster_enter and inspect_friend_realm is not True:
         raise ValueError("oas_source_foster_enter requires inspect_friend_realm=True")
     source, resources = Path(source_root), Path(resource_dir)
     if oas_source_foster_enter:
         _verify_sources(source, EXPECTED_FOSTER_ENTER_SOURCE_SHA256)
-    raw = compile_kekkai_foster_check(source, resources, calibrations=calibrations)
+    if oas_source_foster_navigation:
+        raw = compile_kekkai_foster_check(source, resources, calibrations=calibrations,
+                                          oas_source_foster_navigation=True)
+    else:
+        # Keep the legacy call shape, including for callers/mocks predating this opt-in.
+        raw = compile_kekkai_foster_check(source, resources, calibrations=calibrations)
     realm_harvest = compile_kekkai_realm_harvest(source, resources)
     guild_harvest = compile_kekkai_guild_harvest(source, resources, calibrations=calibrations)
     raw.update(name="oas_kekkai_utilize_occupied_staged", title="结界寄养与收取")
@@ -452,6 +469,121 @@ def _same_foster_binding(actual, expected):
         return len(actual) == len(expected) and all(
             _same_foster_binding(a, b) for a, b in zip(actual, expected))
     return actual == expected
+
+
+def _bind_foster_navigation_source(raw, source, resources):
+    """Bind exactly two pristine base-fragment leaves after approved pins pass.
+
+    Validate BOTH states/resources before any mutation. Later candidate binders
+    may append their existing guards/bookkeeping; this pass never replaces them.
+    """
+    import copy
+    import math
+
+    from .oas_battle import _Sources
+    from ..vision.template import _scale_values, load_image
+
+    states, variables = raw.get("states"), raw.get("vars")
+    contract = raw.get("oas_kekkai_foster_contract")
+    if (type(states) is not list or type(variables) is not dict or type(contract) is not dict
+            or contract.get("original_task_complete") is not False
+            or type(contract.get("source_obligations")) is not list
+            or "oas_source_foster_navigation" in contract):
+        raise ValueError("foster navigation binding structure mismatch: states/vars/contract")
+    initial = {"ku_phase": "navigate", "ku_seconds": -1,
+               "ku_next_delay_seconds": -1, "ku_checked_at_ms": -1}
+    if any(key not in variables or not _same_foster_binding(variables[key], value)
+           for key, value in initial.items()):
+        raise ValueError("foster navigation binding structure mismatch: initial variables")
+    scales = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2]
+    if list(_scale_values(None, [0.5, 1.2, 0.1])) != scales:
+        raise ValueError("foster navigation blocker: native scale_range cannot reproduce source default scales")
+    sources = _Sources(source)
+    document = load_yaml(resources / "KekkaiUtilize.yaml")["resources"]
+    realm = {"any": [{"res": "KekkaiUtilize::I_REALM_SHIN"},
+                     {"res": "KekkaiUtilize::I_SHI_DEFENSE", "scale_range": [0.8, 1.2]}]}
+    growth = {"res": f"{GROWTH_ASSETS}::I_RS_RECORDS_SHIKI"}
+    replacements, leaves = [], []
+    for state_id, name, phase, context, delay, method, interval in (
+            ("ku_enter_growth", "I_SHI_GROWN", "growth", realm, 1000, "realm_goto_grown", 1),
+            ("ku_friend_list_open", "I_UTILIZE_ADD", "friends", growth, 2000, "grown_goto_utilize", 2)):
+        kind, fields, _ = sources.asset("tasks/KekkaiUtilize/assets.py", "KekkaiUtilizeAssets", name)
+        if kind != "RuleImage" or set(fields) != {"roi_front", "roi_back", "threshold", "method", "file"}:
+            raise ValueError("foster navigation target literal mismatch: " + name)
+        expected_spec = {"type": "image", "front": list(fields["roi_front"]), "roi": list(fields["roi_back"]),
+                         "threshold": fields["threshold"], "method": "Template matching", "roi_expand": 2}
+        spec = document.get(name)
+        if (fields["method"] != "Template matching" or not isinstance(spec, dict)
+                or any(key not in spec or not _same_foster_binding(spec[key], value)
+                       for key, value in expected_spec.items())):
+            raise ValueError("foster navigation generated resource identity mismatch: " + name)
+        original = (Path(source) / fields["file"]).resolve()
+        try:
+            relative = original.relative_to((Path(source) / "tasks/KekkaiUtilize").resolve())
+        except ValueError as exc:
+            raise ValueError("foster navigation target ownership mismatch: " + name) from exc
+        converted = (resources / spec["file"]).resolve()
+        if (converted != (resources / "images/KekkaiUtilize" / relative).resolve()
+                or not original.is_file() or not converted.is_file()
+                or original.read_bytes() != converted.read_bytes()):
+            raise ValueError("foster navigation source/converted image identity mismatch: " + name)
+        # Ordinary native matching can grow undersized ROIs. Reject that case,
+        # rather than silently broadening the source's exact search rectangle.
+        template = load_image(str(converted))
+        height, width = template.shape[:2]
+        x, y, w, h = fields["roi_back"]
+        if (width <= 0 or height <= 0 or x < 2 or y < 2 or x + w + 2 > 1280 or y + h + 2 > 720
+                or (name == "I_UTILIZE_ADD" and (width > w + 4 or height > h + 4))):
+            raise ValueError("foster navigation blocker: exact source ROI/template cannot be represented for " + name)
+        alias = "KekkaiUtilize::" + name
+        old_target = {"res": alias}
+        new_target = {"res": alias}
+        if name == "I_SHI_GROWN":
+            old_target["scale_range"] = [0.8, 1.2]
+            new_target["scale_range"] = [0.5, 1.2, 0.1]
+        else:
+            # Native ordinary Template matching uses >=. For finite binary64
+            # scores, >= nextafter(t,+inf) is EXACTLY > t, not an epsilon heuristic.
+            # Leave the shared resource threshold/method and all other consumers alone.
+            new_target["threshold"] = math.nextafter(float(fields["threshold"]), math.inf)
+        fx, fy, fw, fh = fields["roi_front"]
+        expected = {"id": state_id, "when": {"all": [
+            {"expr": f"ku_phase == {phase!r}"}, context, old_target]},
+            "do": [{"click": [fx, fy, fx + fw, fy + fh], "delay": delay, "recheck": True}]}
+        matches = [state for state in states if isinstance(state, dict) and state.get("id") == state_id]
+        if len(matches) != 1 or not _same_foster_binding(matches[0], expected):
+            raise ValueError("foster navigation binding structure mismatch: " + state_id)
+        replacement = copy.deepcopy(matches[0])
+        replacement["when"]["all"][-1] = new_target
+        replacement["do"][0] = {"click_found": True, "use_match_size": True, "recheck": True,
+                                 "delay": 0, "oas_source": {"backend": "adb", "target": "rule_image"}}
+        replacements.append((matches[0], replacement))
+        node = sources.node(ENTRY, "ScriptTask." + method)
+        leaves.append({"state_id": state_id, "target": alias, "source_method": "ScriptTask." + method,
+                       "source": {"path": ENTRY, "start_line": node.lineno, "end_line": node.end_lineno},
+                       "source_repeat_interval_seconds": interval, "source_threshold": fields["threshold"],
+                       "runtime_template_size": [width, height]})
+    for state, replacement in replacements:
+        state["when"], state["do"] = replacement["when"], replacement["do"]
+    contract["oas_source_foster_navigation"] = {
+        "version": 1, "opt_in": True, "leaves": leaves,
+        "source_designation": FOSTER_ENTER_SOURCE_DESIGNATION,
+        "source_designation_basis": "coordinator designation and existing finite text pins; not Git authentication",
+        "source_pins": dict(EXPECTED_FOSTER_ENTER_SOURCE_SHA256),
+        "scope": "only successful individual growth/add inputs and their target matching; not source navigation loops",
+        "geometry": "full fresh final winning match bbox; multi-scale uses the winning resized template dimensions",
+        "sampler": "existing RuleImage primitive: x + normal(0,width,n=3), then y + normal(0,height,n=3)",
+        "business_delay_ms": 0,
+        "strict_threshold": "multi-scale uses native >; ordinary >= nextafter(source threshold,+inf) exactly encodes >",
+        "device_requirement": "explicit adb, OAS style, observed native 1280x720; existing capability checks, no fallback",
+        "repeat_intervals_bound": False,
+        "remaining": [
+            "Source interval=1/2 gates and resets detection timers on match before input; native state polling is not that timer lifecycle.",
+            "No source-repeat cooldown is claimed or replaced by post-input sleep. Existing loop_delay_ms and later retry bookkeeping remain native adaptations.",
+            "Fresh recheck is retained; successful input is not arrival, complete source-loop timing or business acceptance.",
+        ],
+        "original_task_complete": False,
+    }
 
 
 def _bind_foster_enter_source(raw, *, retry_empty_friends=False):
