@@ -20,6 +20,7 @@ from .oas import _asset_class_map
 from .oas_battle import BATTLE, SOURCE_PINS, _Sources, compile_general_battle
 from .oas_courtyard_costume import bind_courtyard_costume
 from .oas_login import compile_android_login
+from .oas_navigation_costume import bind_navigation_costumes, validate_effective_costumes
 
 
 # Coordinator-approved, finite input-chain pins. These are NOT populated from
@@ -165,7 +166,7 @@ def _bind_body(raw, body, call, result_var):
 def compile_navigation_family(source_root, resource_dir, *, prefix="nav", destination="page_main",
                               battle_config, calibrations=None, android_login=False, separate_battle_defaults=False,
                               asset_overrides=None, courtyard_costume=0, oas_source_login_red_close=False,
-                              soul_overflow=None):
+                              soul_overflow=None, battle_costume=0, shikigami_costume=0):
     """Bind native navigation helpers and the source's freshly constructed fallback.
 
     battle_config='task' retains every runtime GeneralBattle config arm;
@@ -176,7 +177,10 @@ def compile_navigation_family(source_root, resource_dir, *, prefix="nav", destin
     oas_source_login_red_close is a strict, Android-only, single-leaf opt-in;
     it requires an explicitly selected ADB device and never selects a backend.
     soul_overflow is Android-only and is validated by the existing login leaf.
+    battle_costume/shikigami_costume bind effective constructor images only;
+    zero retains the original resources and serialized workflow unchanged.
     """
+    validate_effective_costumes(battle_costume, shikigami_costume)
     if not isinstance(prefix, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", prefix):
         raise ValueError("prefix must be a native identifier")
     if battle_config not in ("task", "default", "missing"):
@@ -275,6 +279,12 @@ def compile_navigation_family(source_root, resource_dir, *, prefix="nav", destin
     raw["navigation_family_contract"] = contract
     if courtyard_costume:
         bind_courtyard_costume(source_root, resource_dir, raw, courtyard_costume)
+    if battle_costume or shikigami_costume:
+        bind_navigation_costumes(source_root, resource_dir, raw, battle_costume=battle_costume,
+                                 shikigami_costume=shikigami_costume, asset_overrides=asset_overrides,
+                                 navigation_graph=graph)
+        source_files.update({item["path"]: item for item in raw["oas_navigation_costume_contract"]["source_files"]})
+        contract["source_files"] = sorted(source_files.values(), key=lambda item: item["path"])
     return {"workflow": raw, "complete": False, "original_task_complete": False,
             "coverage": "navigation-family-fragment", "source_files": contract["source_files"],
             "source_obligations": obligations, "unsupported": copy.deepcopy(obligations),
