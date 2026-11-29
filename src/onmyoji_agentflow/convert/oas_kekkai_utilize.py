@@ -26,6 +26,24 @@ PINS = {
     "module/ocr/sub_ocr.py": "33344898ce3e638bc2d8c3a90bc85cd0586458871c352631416dca02361d994d",
 }
 
+# Finite, previously approved text pins, not hashes approved from this run's
+# observations. Task pins come from PINS above; shared input-chain pins were
+# approved in navigation_family.EXPECTED_LOGIN_RED_CLOSE_SOURCE_SHA256.
+# No Restart/login files or login-specific checker are used for this leaf.
+FOSTER_ENTER_SOURCE_DESIGNATION = "48f34cb0d73304f290e5d653ad052f67da1ff4e6"
+EXPECTED_FOSTER_ENTER_SOURCE_SHA256 = {
+    ENTRY: "6cce0ca52f95b46442e4a93ef8729ff1bfce4ed3c2d8d4ee9aea385ccdc71358",
+    "tasks/KekkaiUtilize/assets.py": "5535d95b6dcf206fb3ad62991e92d54024273a96140b263c9d948c2fc5dba2bd",
+    "tasks/base_task.py": "6d8849bcfdb368a012b9e19e37d446ed3022dad39974ab6eb237c959c43b4c20",
+    "module/atom/image.py": "2311bbbd10920ad545f7af526d4dcd57bfea933bf7bddd36538acb9ffe9afe63",
+    "module/base/utils/utils.py": "2e1f8764a1de02439531001ce74ddd46bb1687ca5068869e06e09e13e76472d5",
+    "module/base/timer.py": "8b4c54c89e03c4588619e5650df85f49bbf94ad3b69bb1da8f9c0a6bba2f14af",
+    "module/device/device.py": "a257021ac90fa128c3a3e8aae8d686290b7ffced7d9a5259e99f534ddfa2a6dd",
+    "module/device/control.py": "a95008ee71be0407cd6bbec9d7cf0ff3402005a903351ade3741977ca68d1e34",
+    "module/device/connection.py": "eca42e08f8a72162ba20c865760e6adef78628e2c2188cebe09993e0ce402478",
+    "module/device/method/adb.py": "cfd028b542e883ab7358d96248369ac4347d23533e79ec6563a330b1b63203c7",
+}
+
 
 def _verify_sources(source, pins):
     for path, expected in pins.items():
@@ -332,9 +350,19 @@ def compile_kekkai_guild_harvest(source_root, resource_dir, *, calibrations=None
 
 def compile_kekkai_occupied_candidate(source_root, resource_dir, *, calibrations=None,
                                      scan_friends=False, retry_empty_friends=False, inspect_friend_realm=False,
-                                     place_friend_unit=False):
-    """Compose the occupied or disabled foster path through the scheduled exit."""
+                                     place_friend_unit=False, oas_source_foster_enter=False):
+    """Compose the occupied or disabled foster path through the scheduled exit.
+
+    oas_source_foster_enter binds only one successful ranked ENTER input, not
+    the selector's other clicks/swipes or the source's retry loop.
+    """
+    if type(oas_source_foster_enter) is not bool:
+        raise ValueError("oas_source_foster_enter must be a strict bool")
+    if oas_source_foster_enter and inspect_friend_realm is not True:
+        raise ValueError("oas_source_foster_enter requires inspect_friend_realm=True")
     source, resources = Path(source_root), Path(resource_dir)
+    if oas_source_foster_enter:
+        _verify_sources(source, EXPECTED_FOSTER_ENTER_SOURCE_SHA256)
     raw = compile_kekkai_foster_check(source, resources, calibrations=calibrations)
     realm_harvest = compile_kekkai_realm_harvest(source, resources)
     guild_harvest = compile_kekkai_guild_harvest(source, resources, calibrations=calibrations)
@@ -407,8 +435,77 @@ def compile_kekkai_occupied_candidate(source_root, resource_dir, *, calibrations
         _bind_friend_realm_inspection(raw)
     if place_friend_unit:
         _bind_friend_placement(raw, resources)
+    if oas_source_foster_enter:
+        _bind_foster_enter_source(raw, retry_empty_friends=retry_empty_friends)
     load_workflow(raw, [resources.parent.parent])
     return raw
+
+
+def _same_foster_binding(actual, expected):
+    """Structural equality without bool/int or int/float substitutions."""
+    if type(actual) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return actual.keys() == expected.keys() and all(
+            _same_foster_binding(actual[key], value) for key, value in expected.items())
+    if isinstance(expected, list):
+        return len(actual) == len(expected) and all(
+            _same_foster_binding(a, b) for a, b in zip(actual, expected))
+    return actual == expected
+
+
+def _bind_foster_enter_source(raw, *, retry_empty_friends=False):
+    """Bind the unique compiled ENTER leaf only after approved pins pass."""
+    state_id = "ku_friend_list_ready"
+    button = "KekkaiUtilize::I_U_ENTER_REALM"
+    spec = {"max_pages": 30, "selected_tabs": [
+        "KekkaiUtilize::I_UTILIZE_FRIEND_GROUP", "KekkaiUtilize::I_UTILIZE_ZONES_GROUP"],
+        "enter_realm": {"button": button, "entered_var": "ku_foster_entered"}}
+    terms = [{"expr": "ku_phase == 'friends'"}, {"res": button}]
+    initial = {"ku_foster_entered": False, "ku_friend_entered_ms": -1}
+    if retry_empty_friends:
+        spec["exhausted_var"] = "ku_foster_exhausted"
+        terms.append({"expr": "not ku_foster_exhausted"})
+        initial["ku_foster_exhausted"] = False
+    expected = {"id": state_id, "when": {"all": terms}, "do": [{"select_foster": spec}]}
+    states, variables = raw.get("states"), raw.get("vars")
+    if type(states) is not list or type(variables) is not dict:
+        raise ValueError("foster ENTER binding structure mismatch: states/vars")
+    matches = [state for state in states if isinstance(state, dict) and state.get("id") == state_id]
+    if len(matches) != 1 or not _same_foster_binding(matches[0], expected):
+        raise ValueError("foster ENTER binding structure mismatch: " + state_id)
+    if any(key not in variables or not _same_foster_binding(variables[key], value)
+           for key, value in initial.items()):
+        raise ValueError("foster ENTER binding structure mismatch: initial variables")
+    contract = raw.get("oas_kekkai_candidate_contract")
+    if (type(contract) is not dict or contract.get("original_task_complete") is not False
+            or type(contract.get("source_obligations")) is not list or "oas_source_foster_enter" in contract):
+        raise ValueError("foster ENTER binding structure mismatch: candidate contract")
+
+    # Only this nested field changes executable workflow data. The engine owns
+    # the fresh final button box and fixed 500 ms successful-input business wait.
+    matches[0]["do"][0]["select_foster"]["enter_realm"]["oas_source"] = {
+        "backend": "adb", "target": "rule_image"}
+    contract["oas_source_foster_enter"] = {
+        "version": 1, "opt_in": True, "state_id": state_id, "action_index": 0,
+        "spec_path": "select_foster.enter_realm", "oas_source": {"backend": "adb", "target": "rule_image"},
+        "source": {"path": ENTRY, "start_line": 451, "end_line": 481},
+        "source_designation": FOSTER_ENTER_SOURCE_DESIGNATION,
+        "source_designation_basis": "coordinator designation and finite approved text pins; not Git authentication",
+        "source_hash_normalization": "read_text(encoding='utf-8-sig'), universal newlines, SHA256(text.encode('utf-8'))",
+        "source_pins": dict(EXPECTED_FOSTER_ENTER_SOURCE_SHA256),
+        "scope": "one successful ranked-foster ENTER input leaf and its 500 ms business wait only",
+        "geometry": "full fresh final positive ENTER RuleImage match box, after dual-tab recheck",
+        "guards": "unique nickname ownership, highlighted friend, card type/stars and unread cross-region rows retained",
+        "sampler": "x + normal(0, width, n=3), then y + normal(0, height, n=3); no legacy press/common jitter",
+        "business_delay_ms": 500,
+        "backend_wait": "existing source ADB primitive: command elapsed <=50 ms adds a full 50 ms",
+        "device_requirement": "caller explicitly selects method: adb, OAS style and observed native 1280x720; no fallback",
+        "success_marker": "entered_var is set only after input and business wait return successfully",
+        "observe": "selector returns before input/capability checks; zero input is not backend validation",
+        "not_covered": ["other selector/navigation/placement clicks", "140 px scrolling or ranking coverage",
+            "source 20-second entry retry loop and 2500 ms retry gate", "completed task or measured physical touch duration"],
+    }
 
 
 def _bind_friend_realm_inspection(raw):
