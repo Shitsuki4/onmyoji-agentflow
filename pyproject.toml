@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "onmyoji-agentflow"
 dynamic = ["version"]
-description = "阴阳师 MuMu 12 工作流引擎：把 assttyys / OnmyojiAutoScript 的识别数据转成 YAML 状态机，带大模型监管和上游自动同步"
+description = "阴阳师 MuMu 12 工作流引擎：增量转换 assttyys_autojs 与 OnmyojiAutoScript 脚本，提供可诊断、可回滚的 YAML 工作流、模拟器运行和本机面板"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "GPL-3.0-or-later"}
@@ -36,6 +36,8 @@ oaf = "onmyoji_agentflow.cli:main"
 [project.urls]
 Homepage = "https://github.com/Shitsuki4/onmyoji-agentflow"
 Issues = "https://github.com/Shitsuki4/onmyoji-agentflow/issues"
+Changelog = "https://github.com/Shitsuki4/onmyoji-agentflow/blob/main/CHANGELOG.md"
+Releases = "https://github.com/Shitsuki4/onmyoji-agentflow/releases"
 
 [tool.setuptools.dynamic]
 version = {attr = "onmyoji_agentflow.__version__"}
