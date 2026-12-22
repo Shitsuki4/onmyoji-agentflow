@@ -7,6 +7,7 @@
 ### 修复
 
 - 索引旧版 OAS 上游源码时，仅过滤 `invalid escape sequence` 类 `SyntaxWarning`，避免启动面板时刷出遗留路径字符串警告。上游源码、源码指纹、其他警告和语法错误均保持原样。
+- 修复 MCP 启动工作流后立即停止时的竞态，确保停止请求在执行线程获取设备租约前到达时仍会生效。
 - 在严格警告模式下增加回归覆盖，确认有效语法错误仍会正常报错。
 
 ### 验证
@@ -14,6 +15,7 @@
 - GitHub Actions 通过 Windows 和 Ubuntu 的 Python 3.10、3.12 测试矩阵。
 - GitHub Actions 通过 Windows 和 Ubuntu 的真实上游同步检查。
 - 针对性测试在 `PYTHONWARNINGS=error::SyntaxWarning` 下通过。
+- MCP 运行与停止回归以及延迟获取设备租约的竞态测试通过。
 - 本版本为 0.2.0 的维护更新，不改变工作流行为或上游脚本内容。
 
 ## 0.2.0

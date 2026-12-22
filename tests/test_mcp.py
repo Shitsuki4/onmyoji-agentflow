@@ -139,6 +139,40 @@ def test_run_and_stop(app):
     assert job["status"] == "finished"
 
 
+def test_stop_request_is_preserved_until_mcp_worker_acquires_execution_lease(app, monkeypatch):
+    server = MCPServer(app)
+    app.holder["frames"] = [blank()]
+    entered_execution = threading.Event()
+    allow_execution = threading.Event()
+    original_execution = app.supervisor.execution
+
+    class DelayedExecution:
+        def __init__(self, context):
+            self.context = context
+
+        def __enter__(self):
+            entered_execution.set()
+            assert allow_execution.wait(5)
+            return self.context.__enter__()
+
+        def __exit__(self, *exc):
+            return self.context.__exit__(*exc)
+
+    monkeypatch.setattr(app.supervisor, "execution",
+                        lambda instance, owner: DelayedExecution(original_execution(instance, owner)))
+    res, data = call(server, "run_workflow", {"workflow": "orochi", "mode": "trial", "actions": 1000})
+    assert data["status"] == "running"
+    assert entered_execution.wait(5)
+
+    res, data = call(server, "stop_workflow", {})
+    assert data["stopping"] is True
+    allow_execution.set()
+    job = server.tools.jobs["main"]
+    assert job["done"].wait(30)
+    assert job["status"] == "finished"
+    assert job["summary"]["status"] == "stopped"
+
+
 def test_sensitive_confirmation_needs_the_person(app):
     server = MCPServer(app)
     cid = app.broker.request("抽卡", "用勾玉抽一次", "main")

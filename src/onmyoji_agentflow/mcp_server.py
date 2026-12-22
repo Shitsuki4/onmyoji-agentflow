@@ -416,20 +416,30 @@ class AgentTools:
             if cur and cur["status"] == "running":
                 raise ToolError(f"实例 {instance} 正在运行 {cur['workflow']}，先 stop_workflow 或等它结束")
             job = {"workflow": wf.name, "instance": instance, "mode": mode, "params": validated,
-                   "status": "running", "started": time.time(), "done": threading.Event()}
+                   "status": "running", "started": time.time(), "done": threading.Event(),
+                   "stop_mode": None}
             self.jobs[instance] = job
         self.app.store.event("info", "mcp", f"MCP 启动 {wf.name}@{instance}（{mode}）")
 
         def work():
             try:
-                if mode == "run":
-                    out = sup.run(wf.name, instance, validated, repair=repair)
-                    job.update(summary=out.result.summary(), notes=list(out.notes), level=out.level, ok=out.result.ok)
-                else:
-                    sup.stop_flags.setdefault(instance, threading.Event()).clear()
-                    res = sup._run_once(wf, instance, validated, mode=mode,
-                                        max_seconds=seconds, max_actions=actions, observe=mode == "observe")
-                    job.update(summary=res.summary(), ok=res.ok)
+                # Claim the device before advertising the MCP job as cancellable. A stop can
+                # arrive while the worker is waiting to acquire the lease, so retain that
+                # request on the job and apply it after execution() has initialized flags.
+                with sup.execution(instance, f"mcp-workflow:{wf.name}:{mode}") as lease:
+                    with self.lock:
+                        requested_stop = job.get("stop_mode")
+                    if requested_stop == "immediate":
+                        sup.stop_flags.setdefault(instance, threading.Event()).set()
+                    elif requested_stop == "after_battle":
+                        lease.request_stop(requested_stop)
+                    if mode == "run":
+                        out = sup.run(wf.name, instance, validated, repair=repair)
+                        job.update(summary=out.result.summary(), notes=list(out.notes), level=out.level, ok=out.result.ok)
+                    else:
+                        res = sup._run_once(wf, instance, validated, mode=mode,
+                                            max_seconds=seconds, max_actions=actions, observe=mode == "observe")
+                        job.update(summary=res.summary(), ok=res.ok)
                 job["status"] = "finished"
             except Exception as e:  # noqa: BLE001
                 logger.exception("MCP run failed")
@@ -463,7 +473,20 @@ class AgentTools:
         return _result(view)
 
     def t_stop_workflow(self, args, session):
-        return _result(self.app.plans.stop(self._instance(args), args.get("mode", "immediate")))
+        instance = self._instance(args)
+        mode = args.get("mode", "immediate")
+        if mode not in ("immediate", "after_battle"):
+            raise ToolError("停止模式必须是 immediate 或 after_battle")
+        with self.lock:
+            job = self.jobs.get(instance)
+            active = bool(job and job["status"] == "running")
+            if active:
+                job["stop_mode"] = mode
+        result = self.app.plans.stop(instance, mode)
+        if active:
+            # The MCP worker is already accepted even if it has not acquired the OS lease yet.
+            result["stopping"] = True
+        return _result(result)
 
     def t_observe(self, args, session):
         wf = self._workflow(args)
