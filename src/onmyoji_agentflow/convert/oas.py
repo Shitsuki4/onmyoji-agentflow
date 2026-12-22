@@ -13,7 +13,7 @@ import json
 import os
 import re
 import shutil
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 from ..yamlio import dump_yaml
@@ -102,6 +102,13 @@ def convert_task(task_dir: Path, out_dir: Path, task_name: str | None = None) ->
                 image_name = it.get("imageName")
                 if not isinstance(image_name, str) or not image_name:
                     raise ValueError(f"invalid imageName in {jf} at index {index}")
+                # Upstream metadata may be converted on a different OS from
+                # the one that produced it. Reject Windows absolute and UNC
+                # paths even when this converter is running on POSIX, where
+                # pathlib would otherwise treat them as ordinary filenames.
+                windows_image_path = PureWindowsPath(image_name)
+                if windows_image_path.drive or windows_image_path.is_absolute():
+                    raise ValueError(f"OAS image source escapes allowed directory: {image_name}")
                 src = _contained_path(task_root, jf.parent / image_name, description="OAS image source")
                 source_rel = src.relative_to(task_root).as_posix()
                 rel = (Path("images") / task_name / source_rel).as_posix()

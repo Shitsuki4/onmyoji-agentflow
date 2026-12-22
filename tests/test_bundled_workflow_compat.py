@@ -48,7 +48,7 @@ def test_bundled_exploration_contains_color_and_ocr_chapter_fallback():
 
 
 def test_dark_mumu_snapshot_matches_dark_compatibility_anchors():
-    from PIL import Image
+    import cv2
     import numpy as np
 
     from onmyoji_agentflow.vision.colors import compare_colors
@@ -56,7 +56,8 @@ def test_dark_mumu_snapshot_matches_dark_compatibility_anchors():
     image = WORKFLOW_DIR.parents[3] / ".tmp" / "mumu-exploration-entry-20261222.png"
     if not image.is_file():
         return
-    frame = np.asarray(Image.open(image).convert("RGB"))[:, :, ::-1]
+    frame = cv2.imread(str(image), cv2.IMREAD_COLOR)
+    assert frame is not None
     workflow = load_workflow("exploration")
     assert not compare_colors(frame, workflow["inline_resources"][COMPAT_NAME]["points"], 93)
     assert compare_colors(frame, workflow["inline_resources"][DARK_COMPAT_NAME]["points"], 93)
