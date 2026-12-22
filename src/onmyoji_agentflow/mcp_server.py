@@ -976,24 +976,27 @@ def make_http_handler(server: MCPServer, token: str | None = None, path: str = "
 
         def _guard(self) -> bool:
             """Only local clients: Host and Origin must be loopback (DNS rebinding), token when set."""
+            def reject(code: int, message: str) -> bool:
+                # Rejected POST bodies have not been consumed.  Closing the
+                # HTTP/1.1 connection prevents unread body bytes from being
+                # parsed as a subsequent request on the same socket.
+                self.close_connection = True
+                self._send(code, {"error": message}, {"Connection": "close"})
+                return False
+
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").startswith("[") \
                 else (self.headers.get("Host") or "").split("]")[0] + "]"
             if host and not _loopback(host):
-                self._send(403, {"error": "只接受本机访问"})
-                return False
+                return reject(403, "只接受本机访问")
             origin = self.headers.get("Origin")
             if origin and origin != "null" and not _loopback(urlparse(origin).hostname or ""):
-                self._send(403, {"error": "不接受网页跨站访问"})
-                return False
+                return reject(403, "不接受网页跨站访问")
             if origin == "null":
-                self._send(403, {"error": "不接受网页跨站访问"})
-                return False
+                return reject(403, "不接受网页跨站访问")
             if token and not secrets.compare_digest(self.headers.get("Authorization", ""), f"Bearer {token}"):
-                self._send(401, {"error": "需要 Authorization: Bearer <token>"})
-                return False
+                return reject(401, "需要 Authorization: Bearer <token>")
             if urlparse(self.path).path != path:
-                self._send(404, {"error": f"MCP 地址是 {path}"})
-                return False
+                return reject(404, f"MCP 地址是 {path}")
             return True
 
         def do_GET(self):

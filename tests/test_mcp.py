@@ -386,6 +386,7 @@ def test_http_loopback_only_session_and_token(app):
         with pytest.raises(urllib.error.HTTPError) as e:
             _post(url, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
         assert e.value.code == 401
+        assert e.value.headers.get("Connection") == "close"
         with pytest.raises(urllib.error.HTTPError) as e:
             _post(url, {"jsonrpc": "2.0", "id": 1, "method": "ping"}, {**auth, "Origin": "https://evil.example"})
         assert e.value.code == 403
