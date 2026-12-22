@@ -1,15 +1,20 @@
 """Actual inert OAS callback source/resource conformance; no emulator inputs."""
 import os
 from pathlib import Path
+import shutil
 
 import pytest
 
 from onmyoji_agentflow.convert import navigation_family as family
 from onmyoji_agentflow.convert.navigation import read_navigation
 from onmyoji_agentflow.convert.oas import _asset_class_map, convert_task
+from onmyoji_agentflow.convert import oas_goto_main
+from onmyoji_agentflow.convert.oas_goto_main import (
+    RECENT_NAVIGATOR_PIN, compile_goto_main_candidate,
+)
 from onmyoji_agentflow.errors import WorkflowError
 from onmyoji_agentflow.workflow.schema import load_workflow
-from onmyoji_agentflow.yamlio import dump_yaml
+from onmyoji_agentflow.yamlio import dump_yaml, load_yaml
 
 
 @pytest.fixture(scope="module")
@@ -36,7 +41,8 @@ def converted(inert_source, tmp_path_factory):
             for child in value:
                 walk(child)
     walk(graph)
-    tasks.update(("Component_GeneralBattle", "Component_GeneralBuff", "Component_GeneralInvite", "Restart", "GlobalGame", "GameUi"))
+    tasks.update(("Component_GeneralBattle", "Component_GeneralBuff", "Component_GeneralInvite",
+                  "Component_SwitchAccount", "Restart", "GlobalGame", "GameUi"))
     for task in sorted(tasks):
         relative = task.replace("Component_", "Component/", 1)
         convert_task(inert_source / "tasks" / relative, folder, task)
@@ -135,3 +141,80 @@ def test_navigation_family_binds_courtyard_costume(inert_source, converted):
     assert raw["oas_courtyard_costume_contract"]["configured_costume"] == 17
     assets = raw["oas_courtyard_costume_contract"]["source_assets"]["GameUi::I_CHECK_MAIN"]
     assert assets == ["I_CHECK_MAIN_17_A", "I_CHECK_MAIN_17_B", "I_CHECK_MAIN_17_C"]
+
+
+def test_recent_courtyard_costume_roi_change_is_preserved(recent_goto_main_scope, converted):
+    source = recent_goto_main_scope
+    stage, folder = converted
+    convert_task(source / "tasks/Component/Costume", folder, "Component_Costume")
+    packet = family.compile_navigation_family(
+        source, folder, battle_config="default", courtyard_costume=9,
+    )
+    raw = packet["workflow"]
+    load_workflow(raw, [stage / "resources"])
+    spec = raw["inline_resources"]["ConfiguredCourtyard::I_MAIN_GOTO_EXPLORATION_9"]
+    assert spec["roi"] == [300, 60, 680, 200]
+    assert spec["threshold"] == 0.75
+
+
+@pytest.fixture
+def recent_goto_main_scope(inert_source, tmp_path):
+    recent = Path(__file__).resolve().parents[1] / ".work/upstreams/oas-recent"
+    if not (recent / "tasks/GameUi/navigator.py").is_file():
+        pytest.skip("recent OAS source checkout unavailable")
+    # Keep the fixture focused on the two requested source changes. Other
+    # recent OAS files have independent converter pins and remain fail-closed.
+    scoped = tmp_path / "oas"
+    shutil.copytree(inert_source, scoped, copy_function=os.link,
+                    ignore=shutil.ignore_patterns(".git", "__pycache__", ".pytest_cache"))
+    for relative in ("tasks/GameUi/navigator.py", "module/config/config_model.py",
+                     "tasks/Restart/login.py", "tasks/Restart/assets.py", "tasks/GlobalGame/assets.py",
+                     "tasks/Component/SwitchAccount/assets.py", "tasks/Component/Costume/assets.py"):
+        destination = scoped / relative
+        destination.unlink()
+        shutil.copy2(recent / relative, destination)
+    return scoped
+
+
+def test_goto_main_accepts_recent_navigator_and_config_model_changes(
+        recent_goto_main_scope, converted, monkeypatch):
+    source = recent_goto_main_scope
+    stage, folder = converted
+    report = convert_task(source / "tasks/GlobalGame", folder, "GlobalGame")
+    assert not report["missing"]
+
+    # This pin review is scoped to GotoMain navigation. Keep its independently
+    # audited Android login fragment out of this test so unrelated login-source
+    # drift remains fail-closed at its own converter boundary.
+    compile_family = family.compile_navigation_family
+    def without_login(source_root, resource_dir, **kwargs):
+        kwargs["android_login"] = False
+        return compile_family(source_root, resource_dir, **kwargs)
+    monkeypatch.setattr(oas_goto_main, "compile_navigation_family", without_login)
+
+    packet = compile_goto_main_candidate(source, folder)
+    raw = packet["workflow"]
+    contract = raw["oas_goto_main_contract"]
+    assert contract["navigator_source_pin"] == RECENT_NAVIGATOR_PIN
+    assert "module/config/config_model.py" not in contract["source_pins"]
+    assert {"when": {"res": "GlobalGame::I_UI_BACK_GRAY"},
+            "action": {"click_found": True, "use_match_size": True,
+                        "delay": 800, "recheck": True}} in raw["navigation"]["unknown_closers"]
+    assert any(state["id"] == "gm_nav_drive" and
+               state["do"][0]["navigate"]["destination"] == "page_main"
+               for state in raw["states"])
+    load_workflow(raw, [stage / "resources"])
+
+
+def test_goto_main_recent_navigator_fails_closed_without_its_added_resource(recent_goto_main_scope, converted):
+    source = recent_goto_main_scope
+    _, folder = converted
+    report = convert_task(source / "tasks/GlobalGame", folder, "GlobalGame")
+    assert not report["missing"]
+    resource_file = folder / "GlobalGame.yaml"
+    document = load_yaml(resource_file)
+    del document["resources"]["I_UI_BACK_GRAY"]
+    resource_file.write_text(dump_yaml(document), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="GlobalGame::I_UI_BACK_GRAY"):
+        compile_goto_main_candidate(source, folder)

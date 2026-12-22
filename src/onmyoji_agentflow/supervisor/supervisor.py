@@ -153,9 +153,13 @@ class Supervisor:
                   observe: bool = False, initial_vars: dict | None = None,
                    validate_params: bool = True, first_run_approved: bool = False,
                    scheme_checkpoint=None, resume_from=None) -> RunResult:
+        published = (mode == "run" and wf.path is not None
+                     and wf.path.resolve().parent == (self.ws.path / "workflows").resolve())
+        source_current = True
         if not observe:
             from ..programs import assert_current
-            assert_current(wf, wf.path.parent.parent if wf.path else self.ws.path)
+            source_current = assert_current(wf, wf.path.parent.parent if wf.path else self.ws.path,
+                                            allow_stale=published)
             activity = workflow_activity(wf.raw)
             if activity is not None:
                 activity.assert_battle_open()
@@ -163,7 +167,14 @@ class Supervisor:
         with self.execution(instance, f"workflow:{wf.name}:{mode}") as lease:
             lease.update(workflow=wf.name, mode=mode, params=params)
             source = wf.raw.get("source") or {}
-            if not observe and isinstance(source, dict) and source.get("entry_id"):
+            from ..sync import CONVERTER_VERSION
+            automatic_release = (published and source.get("verification") == "structural"
+                                 and source.get("converter_version") == CONVERTER_VERSION
+                                  and self._upstream_release_known(source,
+                                      wf.path.parent.parent if wf.path else self.ws.path,
+                                      allow_stale=True)
+                                 and bool((self.cfg.get("upstream") or {}).get("auto_publish", True)))
+            if not observe and not automatic_release and isinstance(source, dict) and source.get("entry_id"):
                 digest = wf.digest()
                 approved = self.store.query("SELECT approved FROM program_activations WHERE instance=? AND digest=?",
                                             (instance, digest))
@@ -208,6 +219,11 @@ class Supervisor:
             if resume_from is not None and not self.store.claim_scheme_pause(resume_from):
                 raise WorkflowError("方案暂停记录已被恢复")
             res = runner.run()
+            if source_current is False:
+                res.evidence["source_fallback"] = {key: source.get(key)
+                    for key in ("origin", "entry_id", "fingerprint", "commit")}
+                self.store.event("warn", "supervisor",
+                    f"{wf.name}@{instance} 使用已有已发布版本，上游来源目录已变化")
             restore_pause = None
             if resume_from is not None:
                 res.evidence["resumed_from_run_id"] = resume_from
@@ -260,6 +276,22 @@ class Supervisor:
     def _run_digest(self, wf):
         return wf.digest({"humanize": self.cfg.get("humanize"), "game": self.cfg.get("game")})
 
+    @staticmethod
+    def _upstream_release_known(source: dict, root: Path, *, allow_stale: bool = False) -> bool:
+        if (not isinstance(source, dict) or source.get("origin") not in ("oas", "assttyys")
+                or not source.get("entry_id") or not source.get("fingerprint")):
+            return False
+        if source.get("generated_template") is True:
+            return (source.get("verification") == "structural"
+                    and bool(source.get("converter_version")))
+        catalog = root / "resources" / "upstream" / source["origin"] / "programs" / "index.yaml"
+        if not catalog.is_file():
+            return False
+        from ..yamlio import load_yaml
+        return any(entry.get("id") == source.get("entry_id")
+                   and (allow_stale or entry.get("fingerprint") == source.get("fingerprint"))
+                   for entry in (load_yaml(catalog) or {}).get("entries", []))
+
     def resume_scheme(self, run_id: int) -> RunResult:
         """Claim one stored pause and restart only that scheme on its original device."""
         from ..programs import assert_current
@@ -275,7 +307,7 @@ class Supervisor:
             wf = self.load(row["workflow_file"])
             if not wf.raw.get("scheme_lifecycle") or self._run_digest(wf) != row["digest"]:
                 raise WorkflowError("工作流、资源或运行配置已变化，无法恢复旧方案")
-            assert_current(wf, self.ws.path)
+            assert_current(wf, self.ws.path, allow_stale=True)
             checkpoint = json.loads(row["checkpoint"])
             resume_elapsed_ms(wf.raw, checkpoint, time.time())
             return self._run_once(wf, instance, {}, scheme_checkpoint=checkpoint, resume_from=run_id)
@@ -352,7 +384,7 @@ class Supervisor:
     def _run(self, name, instance, params, repair):
         wf = self.load(name)
         from ..programs import assert_current
-        assert_current(wf, self.ws.path)
+        source_current = assert_current(wf, self.ws.path, allow_stale=True)
         activity = workflow_activity(wf.raw)
         if activity is not None:
             activity.assert_battle_open()
@@ -360,6 +392,8 @@ class Supervisor:
         original_params = dict(params)
         res = self._run_once(wf, instance, params)
         outcome = Outcome(res, attempts=[res.summary()])
+        if source_current is False:
+            outcome.notes.append("上游来源目录已变化，继续执行已有已发布版本")
         retries = 0
         call_active_var = wf.raw.get("navigation", {}).get("call_active_var")
         lifecycle = wf.raw.get("scheme_lifecycle")
@@ -452,6 +486,53 @@ class Supervisor:
             "account_requires": wf.requires,
             "workflow_yaml": wf.dump()[:12000],
         }
+        source = wf.raw.get("source") or {}
+        if isinstance(source, dict) and source.get("entry_id"):
+            root = wf.path.parent.parent if wf.path else self.ws.path
+            catalog = root / "resources" / "upstream" / source.get("origin", "") / "programs"
+            index = catalog / "index.yaml"
+            from ..yamlio import load_yaml
+            entries = (load_yaml(index) or {}).get("entries", []) if index.is_file() else []
+            catalog_entry = next((row for row in entries if row.get("id") == source["entry_id"]
+                                  and row.get("fingerprint") == source.get("fingerprint")), None)
+            if catalog_entry is not None or source.get("source_objects"):
+                entry = {**(catalog_entry or {}), **source}
+                entry.setdefault("files", entry.get("source_files", []))
+                object_map = entry.get("source_objects") or {}
+                import hashlib
+                source_index = {}
+                for path, digest in object_map.items():
+                    if (not isinstance(path, str) or not path or Path(path).is_absolute()
+                            or ".." in Path(path).parts or not re.fullmatch(r"[0-9a-f]{64}", str(digest))):
+                        continue
+                    object_path = catalog / "objects" / f"{digest}.txt"
+                    if not object_path.is_file():
+                        continue
+                    data = object_path.read_bytes()
+                    if hashlib.sha256(data).hexdigest() == digest:
+                        source_index[path] = {"sha256": digest, "length": len(data)}
+                legacy = not source_index
+                if legacy:
+                    source_index = {path: {"length": (catalog / "src" / f"{path}.txt").stat().st_size}
+                                    for path in entry.get("files", [])
+                                    if (catalog / "src" / f"{path}.txt").is_file()}
+                # Keep diagnosis input bounded while retaining a complete index
+                # so an external agent can request specific source pages.
+                priorities = list(dict.fromkeys((entry.get("entry_files") or []) + list(source_index)))
+                snippets, budget = {}, 24000
+                for path in priorities:
+                    if path not in source_index or budget <= 0:
+                        continue
+                    digest = object_map.get(path)
+                    source_path = (catalog / "objects" / f"{digest}.txt") if digest else (catalog / "src" / f"{path}.txt")
+                    if not source_path.is_file():
+                        continue
+                    excerpt = source_path.read_text(encoding="utf-8")[:min(8000, budget)]
+                    snippets[path] = excerpt
+                    budget -= len(excerpt)
+                text["source_snapshot"] = {"fingerprint": entry["fingerprint"],
+                    "commit": entry.get("commit"), "source_index": source_index,
+                    "source_excerpts": snippets, "resource_files": entry.get("resource_files", [])}
         content = [{"type": "text", "text": json.dumps(text, ensure_ascii=False, default=str)}]
         if frame is not None:
             content.append({"type": "image_url", "image_url": {"url": image_to_data_url(frame)}})
@@ -519,6 +600,8 @@ class Supervisor:
         # 1. schema
         try:
             wf = self.load(name, tmp)
+            from ..programs import assert_current
+            assert_current(wf, tmp)
         except (WorkflowError, OSError) as e:
             report.update(failed_step="格式检查", error=str(e))
             return False, report

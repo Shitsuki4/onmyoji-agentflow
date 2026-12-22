@@ -104,7 +104,7 @@ def _file_obligations(path, text):
 
 def source_obligations(entry, root):
     """Derive obligations from source bytes, never from a translator's claims."""
-    folder = Path(root) / "resources/upstream" / entry["source"] / "programs/src"
+    folder = Path(root) / "resources/upstream" / entry["source"] / "programs"
     files, obligations, errors = [], [], []
     paths = entry.get("files") or []
     if not paths:
@@ -117,15 +117,25 @@ def source_obligations(entry, root):
     for path in sorted(required - set(paths)):
         errors.append("入口未收录在源码清单：" + path)
     for path in sorted(set(paths)):
-        target = (folder / (path + ".txt")).resolve()
-        if not target.is_relative_to(folder.resolve()) or not target.is_file():
+        digest = (entry.get("source_objects") or {}).get(path)
+        base = folder / "objects" if digest else folder / "src"
+        target = (base / (f"{digest}.txt" if digest else path + ".txt")).resolve()
+        if not target.is_relative_to(base.resolve()) or not target.is_file():
             errors.append("源码快照缺失：" + path)
             files.append({"path": path, "sha256": None})
             continue
         data = target.read_bytes()
-        files.append({"path": path, "sha256": hashlib.sha256(data).hexdigest()})
         try:
-            found, problems = _file_obligations(path, data.decode("utf-8-sig"))
+            source_text = data.decode("utf-8-sig")
+            observed = hashlib.sha256(source_text.encode()).hexdigest() if digest else hashlib.sha256(data).hexdigest()
+        except UnicodeError:
+            source_text = data.decode("utf-8", errors="replace")
+            observed = hashlib.sha256(data).hexdigest()
+        if digest and observed != digest:
+            errors.append("源码对象指纹不匹配：" + path)
+        files.append({"path": path, "sha256": observed})
+        try:
+            found, problems = _file_obligations(path, source_text)
         except UnicodeError:
             errors.append("源码不是 UTF-8：" + path)
             continue
@@ -133,7 +143,7 @@ def source_obligations(entry, root):
         errors.extend(problems)
     # Recognition assets are source data too. Do not let an unchanged catalog
     # fingerprint conceal altered resource documents or image bytes.
-    resource_root = folder.parent.parent
+    resource_root = Path(root) / "resources/upstream" / entry["source"]
     resources = []
     for relative in sorted(set(entry.get("resource_files") or [])):
         target = (resource_root / relative).resolve()
@@ -288,13 +298,15 @@ def manifest_status(entry, inventory, workflow, review_root=None):
 
 
 def inspect_entry(entry, root):
-    folder = Path(root) / "resources/upstream" / entry["source"] / "programs/src"
+    folder = Path(root) / "resources/upstream" / entry["source"] / "programs"
     files, methods, calls, gaps, inherited = [], [], set(), [], set()
     missing = []
     seeds = set(entry.get("entry_files") or [])
     for path in entry.get("files", []):
-        target = (folder / (path + ".txt")).resolve()
-        if not target.is_relative_to(folder.resolve()) or not target.is_file():
+        digest = (entry.get("source_objects") or {}).get(path)
+        base = folder / "objects" if digest else folder / "src"
+        target = (base / (f"{digest}.txt" if digest else path + ".txt")).resolve()
+        if not target.is_relative_to(base.resolve()) or not target.is_file():
             missing.append(path)
             continue
         data = target.read_bytes()

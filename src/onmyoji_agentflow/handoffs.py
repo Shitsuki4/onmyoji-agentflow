@@ -33,9 +33,48 @@ class Handoffs:
             image = str(self.folder / f"{stamp}.png")
             cv2.imencode(".png", result.last_frame)[1].tofile(image)
         path = self.folder / f"{stamp}.json"
+        source = workflow.raw.get("source") or {}
+        source_snapshot = None
+        if isinstance(source, dict) and source.get("origin") in ("oas", "assttyys") and source.get("entry_id"):
+            workspace = workflow.path.parent.parent if workflow.path else self.sup.ws.path
+            catalog = workspace / "resources" / "upstream" / source["origin"] / "programs"
+            index = catalog / "index.yaml"
+            from .yamlio import load_yaml
+            entries = (load_yaml(index) or {}).get("entries", []) if index.is_file() else []
+            current = next((item for item in entries if item.get("id") == source["entry_id"]
+                            and item.get("fingerprint") == source.get("fingerprint")), None)
+            entry = {**(current or {}), **source}
+            if current is not None or source.get("source_objects") or source.get("source_files"):
+                objects = entry.get("source_objects") or {}
+                files = entry.get("files") or entry.get("source_files") or []
+                source_index = {}
+                for name in files:
+                    digest = objects.get(name)
+                    path = catalog / "objects" / f"{digest}.txt" if digest else catalog / "src" / f"{name}.txt"
+                    if path.is_file():
+                        source_index[name] = {"sha256": digest, "length": path.stat().st_size}
+                source_snapshot = {"root": str(catalog), "files": files,
+                                   "source_index": source_index,
+                                   "entry_files": entry.get("entry_files", []),
+                                   "fingerprint": entry.get("fingerprint"),
+                                   "commit": entry.get("commit"),
+                                   "resource_files": entry.get("resource_files", [])}
+        run_id = result.evidence.get("run_id")
+        run_rows = self.store.query("SELECT summary FROM runs WHERE id=?", (run_id,)) if run_id else []
+        run_summary = None
+        if run_rows:
+            try:
+                run_summary = json.loads(run_rows[0].get("summary") or "null")
+            except (TypeError, ValueError):
+                # A stale or malformed summary should not prevent preserving the failure packet.
+                run_summary = None
         packet = {"format": 1, "workflow": workflow.name, "instance": instance,
-                  "workflow_digest": workflow.digest(), "source": workflow.raw.get("source"),
+                  "workflow_digest": workflow.digest(), "source": source,
+                  "source_snapshot": source_snapshot,
                   "workflow_yaml": workflow.dump(), "failure": result.summary(), "screenshot": image,
+                  # Individual run logs are not persisted today. Keep the field explicit and
+                  # expose the actual persisted run summary alongside global events.
+                  "run_log": None, "run_summary": run_summary,
                   "events": self.store.query("SELECT ts,level,source,message FROM events ORDER BY id DESC LIMIT 30"),
                   "policy": "设备已暂停；不能绕过预算、用户拒绝或工作流变更审批；修改后先验证再恢复任务"}
         path.write_text(json.dumps(packet, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -85,7 +124,10 @@ class Handoffs:
                     frame = cv2.imdecode(np.fromfile(packet["screenshot"], np.uint8), cv2.IMREAD_COLOR)
                 result = RunResult(workflow.name, "failed", reason=summary["reason"],
                     failure_kind=summary["failure_kind"], failed_state=summary.get("failed_state"),
-                    variables=summary.get("variables") or {}, last_frame=frame, evidence=summary.get("evidence") or {})
+                    variables=summary.get("variables") or {}, last_frame=frame,
+                    evidence={**(summary.get("evidence") or {}),
+                              "run_summary": packet.get("run_summary"),
+                              "recent_events": packet.get("events", [])})
                 try:
                     if proposal is None:
                         level, note = self.sup.diagnose_and_repair(workflow, row["instance"], result)

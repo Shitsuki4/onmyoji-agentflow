@@ -7,6 +7,9 @@ import urllib.request
 from pathlib import Path
 
 import pytest
+import cv2
+import numpy as np
+import yaml
 
 from helpers import frame_for
 from onmyoji_agentflow.cli import main
@@ -63,6 +66,97 @@ def test_convert_oas_minimal(tmp_path):
     assert doc["resources"]["S_S"]["to"] == [100, 0, 110, 10]
     assert (tmp_path / "out" / doc["resources"]["I_BTN"]["file"]).exists()
     assert r["navigation"] == {"pages": 2, "links": 1}
+
+
+@pytest.mark.parametrize("image_name", ["../../outside.png", "../../../outside.png", "C:/outside.png"])
+def test_convert_oas_rejects_image_path_escape(tmp_path, image_name):
+    import cv2
+    import numpy as np
+
+    root = tmp_path / "oas" / "tasks" / "Demo" / "res"
+    root.mkdir(parents=True)
+    outside = tmp_path / "outside.png"
+    cv2.imwrite(str(outside), np.zeros((2, 2, 3), np.uint8))
+    (root / "image.json").write_text(json.dumps([{
+        "itemName": "escape", "imageName": image_name,
+        "roiFront": [0, 0, 1, 1], "roiBack": [0, 0, 2, 2],
+    }]), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="escapes allowed directory"):
+        conv_oas.convert_task(root.parent, tmp_path / "out")
+    assert outside.is_file()
+    assert not (tmp_path / "out" / "outside.png").exists()
+
+
+def test_convert_oas_rejects_symlink_escape_and_reports_missing_images(tmp_path):
+    import cv2
+    import numpy as np
+
+    task = tmp_path / "task"
+    task.mkdir()
+    outside = tmp_path / "outside.png"
+    cv2.imwrite(str(outside), np.zeros((2, 2, 3), np.uint8))
+    (task / "escape.png").symlink_to(outside)
+    (task / "image.json").write_text(json.dumps([{
+        "itemName": "escape", "imageName": "escape.png",
+        "roiFront": [0, 0, 1, 1], "roiBack": [0, 0, 2, 2],
+    }]), encoding="utf-8")
+    with pytest.raises(ValueError, match="escapes allowed directory"):
+        conv_oas.convert_task(task, tmp_path / "out")
+
+    task2 = tmp_path / "task_missing"
+    task2.mkdir()
+    (task2 / "image.json").write_text(json.dumps([{
+        "itemName": "missing", "imageName": "gone.png",
+        "roiFront": [0, 0, 1, 1], "roiBack": [0, 0, 2, 2],
+    }]), encoding="utf-8")
+    result = conv_oas.convert_task(task2, tmp_path / "out_missing")
+    assert result["complete"] is False
+    assert result["missing"] and "gone.png" in result["error"]
+
+
+def test_convert_oas_reports_missing_mask_as_incomplete(tmp_path):
+    task = tmp_path / "task_mask"
+    task.mkdir()
+    image = np.zeros((8, 8, 3), np.uint8)
+    assert cv2.imwrite(str(task / "button.png"), image)
+    (task / "image.json").write_text(json.dumps([{
+        "itemName": "masked", "imageName": "button.png",
+        "method": "Masked template matching",
+        "roiFront": [0, 0, 8, 8], "roiBack": [0, 0, 20, 20],
+    }]), encoding="utf-8")
+
+    result = conv_oas.convert_task(task, tmp_path / "out_mask")
+
+    assert result["complete"] is False
+    assert result["missing"] and "button_mask.png" in result["error"]
+    resource = yaml.safe_load((tmp_path / "out_mask/task_mask.yaml").read_text(encoding="utf-8"))
+    assert "mask_file" not in resource["resources"]["I_MASKED"]
+
+
+def test_convert_oas_reports_malformed_task_json(tmp_path):
+    task = tmp_path / "task"
+    task.mkdir()
+    (task / "image.json").write_text("{broken", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid OAS resource JSON"):
+        conv_oas.convert_task(task, tmp_path / "out")
+
+
+def test_convert_oas_isolates_bad_task_and_reports_complete_status(tmp_path):
+    root = tmp_path / "oas"
+    good = root / "tasks" / "Good"
+    good.mkdir(parents=True)
+    (good / "click.json").write_text(json.dumps([{
+        "itemName": "go", "roiFront": [0, 0, 2, 2], "roiBack": [0, 0, 10, 10],
+    }]), encoding="utf-8")
+    bad = root / "tasks" / "Bad"
+    bad.mkdir()
+    (bad / "image.json").write_text("{broken", encoding="utf-8")
+
+    result = conv_oas.convert(root, tmp_path / "out", navigation=False)
+    assert result["tasks"]["Good"]["status"] == "complete"
+    assert result["tasks"]["Bad"]["status"] == "failed"
+    assert "invalid OAS resource JSON" in result["tasks"]["Bad"]["error"]
 
 
 def test_convert_assttyys_minimal(tmp_path):
@@ -136,8 +230,14 @@ def test_web_panel_requires_token(tmp_path):
         base = f"http://127.0.0.1:{port}"
         html = urllib.request.urlopen(base + "/").read().decode()
         assert panel.token in html
-        meta = json.loads(urllib.request.urlopen(base + "/api/meta").read())
+        meta_request = urllib.request.Request(base + "/api/meta", headers={"X-OAF-Token": panel.token})
+        meta = json.loads(urllib.request.urlopen(meta_request).read())
         assert "orochi" in meta["workflows"]
+        assert meta["plans"] == ["daily", "weekly", "all"]
+        forged_host = urllib.request.Request(base + "/api/status", headers={"Host": "attacker.example"})
+        with pytest.raises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(forged_host)
+        assert e.value.code == 403
         req = urllib.request.Request(base + "/api/confirm", data=b'{"id": 1, "approve": true}', method="POST")
         with pytest.raises(urllib.error.HTTPError) as e:
             urllib.request.urlopen(req)
@@ -149,6 +249,134 @@ def test_web_panel_requires_token(tmp_path):
         assert app.broker.status(cid) == "denied"
     finally:
         httpd.shutdown()
+
+
+def test_mobile_pwa_routes_auth_and_static_cache_policy(tmp_path):
+    from http.server import ThreadingHTTPServer
+
+    from onmyoji_agentflow.app import App
+    from onmyoji_agentflow.web import Panel, make_handler
+
+    panel = Panel(App(tmp_path / "home", device_factory=lambda inst: None))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(panel))
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        page = urllib.request.urlopen(base + "/mobile").read().decode()
+        assert "OAF 本机控制" in page and panel.token in page
+        manifest = urllib.request.urlopen(base + "/static/manifest.webmanifest")
+        assert manifest.headers["Cache-Control"] == "public, max-age=3600"
+        assert json.loads(manifest.read())["start_url"] == "/mobile"
+        manifest_data = json.loads(urllib.request.urlopen(base + "/static/manifest.webmanifest").read())
+        assert manifest_data["icons"][0]["src"] == "/static/oaf-icon.svg"
+        icon = urllib.request.urlopen(base + "/static/oaf-icon.svg")
+        assert icon.status == 200 and icon.headers["Content-Type"].startswith("image/svg+xml")
+        sw = urllib.request.urlopen(base + "/static/mobile-sw.js").read().decode()
+        assert "/api/" in sw and "/static/mobile.css" in sw and 'SHELL.includes(u.pathname)' in sw
+        assert "u.pathname==='/mobile'" not in sw
+        assert sw.startswith("const CACHE='oaf-mobile-shell-v2'")
+        assert urllib.request.urlopen(base + "/static/mobile-sw.js").headers["Service-Worker-Allowed"] == "/"
+        assert "navigator.serviceWorker.register('/static/mobile-sw.js',{scope:'/'})" in urllib.request.urlopen(
+            base + "/static/mobile.js").read().decode()
+
+        for path in ("/api/mobile/status", "/api/screenshot?instance=default"):
+            req = urllib.request.Request(base + path)
+            with pytest.raises(urllib.error.HTTPError) as error:
+                urllib.request.urlopen(req)
+            assert error.value.code == 403
+
+        public_api = urllib.request.Request(base + "/api/status")
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(public_api)
+        assert error.value.code == 403
+
+        req = urllib.request.Request(base + "/api/mobile/status", headers={"X-OAF-Token": panel.token})
+        status = json.loads(urllib.request.urlopen(req).read())
+        assert {"devices", "running", "runs"} <= status.keys()
+        meta_request = urllib.request.Request(base + "/api/meta", headers={"X-OAF-Token": panel.token})
+        meta = json.loads(urllib.request.urlopen(meta_request).read())
+        assert "orochi" in meta["workflows"]
+        assert meta["workflow_details"]["orochi"]["title"] == panel.app.supervisor.load("orochi").title
+        assert meta["parameters"]["orochi"]["max_runs"]["default"] == 30
+        page_script = urllib.request.urlopen(base + "/static/mobile.js").read().decode()
+        page = urllib.request.urlopen(base + "/mobile").read().decode()
+        assert "id=params" in page and "已安装工作流" in page
+        assert "function renderParams()" in page_script and "function readParams()" in page_script
+        assert "mode,params" in page_script
+
+        # Mobile controls only allow bounded observe/trial execution. Reject a
+        # full run, and expose an explicit stop endpoint for the mobile UI.
+        body = json.dumps({"workflow": "orochi", "instance": "default", "mode": "run"}).encode()
+        req = urllib.request.Request(base + "/api/mobile/run", data=body, method="POST",
+                                     headers={"X-OAF-Token": panel.token, "Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req)
+        assert error.value.code == 400
+
+        panel.app.plans.stop = lambda instance, mode: {"instance": instance, "stopping": True, "mode": mode}
+        instance = panel.app.instance_names()[0]
+        panel.app.supervisor.runtime_status = lambda instance: {"status": "running", "instance": instance}
+        body = json.dumps({"instance": instance}).encode()
+        req = urllib.request.Request(base + "/api/mobile/stop", data=body, method="POST",
+                                     headers={"X-OAF-Token": panel.token, "Content-Type": "application/json"})
+        stopped = json.loads(urllib.request.urlopen(req).read())
+        assert stopped["stopping"] and stopped["mode"] == "immediate"
+        assert stopped["stop_requested"] is True and stopped["stop_confirmed"] is False
+        req = urllib.request.Request(base + "/api/mobile/status", headers={"X-OAF-Token": panel.token})
+        status = json.loads(urllib.request.urlopen(req).read())
+        assert status["stop_requests"][instance] == {"state": "requested", "mode": "immediate"}
+        panel.app.supervisor.runtime_status = lambda instance: {"status": "finished", "instance": instance}
+        req = urllib.request.Request(base + "/api/mobile/status", headers={"X-OAF-Token": panel.token})
+        status = json.loads(urllib.request.urlopen(req).read())
+        assert status["stop_requests"][instance]["state"] == "confirmed"
+
+        panel.start_run = lambda *args, **kwargs: {"error": "instance busy"}
+        body = json.dumps({"workflow": "orochi", "instance": "default", "mode": "trial"}).encode()
+        req = urllib.request.Request(base + "/api/mobile/run", data=body, method="POST",
+                                     headers={"X-OAF-Token": panel.token, "Content-Type": "application/json"})
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req)
+        assert error.value.code == 409
+        captured = {}
+        panel.start_run = lambda workflow, instance, mode, params, action_limit=30: captured.update(
+            workflow=workflow, instance=instance, mode=mode, params=params, action_limit=action_limit) or {"ok": True}
+        body = json.dumps({"workflow": "orochi", "instance": "default", "mode": "trial",
+                           "params": {"max_runs": 7, "layer": 4}}).encode()
+        req = urllib.request.Request(base + "/api/mobile/run", data=body, method="POST",
+                                     headers={"X-OAF-Token": panel.token, "Content-Type": "application/json"})
+        assert json.loads(urllib.request.urlopen(req).read())["ok"]
+        assert captured == {"workflow": "orochi", "instance": "default", "mode": "trial",
+                            "params": {"max_runs": 7, "layer": 4}, "action_limit": 10}
+
+        req = urllib.request.Request(base + "/static/mobile-sw.js", headers={"Host": "attacker.example"})
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(req)
+        assert error.value.code == 403
+    finally:
+        httpd.shutdown()
+
+
+def test_web_server_rejects_non_loopback_binding(tmp_path):
+    from onmyoji_agentflow.app import App
+    from onmyoji_agentflow.web import serve
+
+    app = App(tmp_path / "home", device_factory=lambda inst: None)
+    with pytest.raises(ValueError, match="只允许绑定本机地址"):
+        serve(app, "0.0.0.0", 8765)
+
+
+def test_web_cli_reports_port_conflicts_actionably(tmp_path, monkeypatch, capsys):
+    from onmyoji_agentflow.app import App
+    from onmyoji_agentflow import web
+
+    class Args:
+        home = str(tmp_path / "home")
+        host = "127.0.0.1"
+        port = 8765
+
+    monkeypatch.setattr(web, "serve", lambda *args: (_ for _ in ()).throw(OSError("address in use")))
+    assert main(["--home", Args.home, "web", "--host", Args.host, "--port", str(Args.port)]) == 2
+    assert "端口是否被占用" in capsys.readouterr().err
 
 
 def test_diagnose_frame_seeds_vars():

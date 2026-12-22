@@ -266,11 +266,35 @@ class Runner:
             from .scheme_lifecycle import latest_scheme
             return latest_scheme(getattr(self, "_scheme_history", ()), cond["scheme_history"]) is not None
         if "all" in cond:
-            return all(self._match(c, img) for c in cond["all"])
+            found, box = self._found, self._found_box
+            matched = False
+            try:
+                matched = all(self._match(c, img) for c in cond["all"])
+                return matched
+            finally:
+                if not matched:
+                    self._found, self._found_box = found, box
         if "any" in cond:
-            return any(self._match(c, img) for c in cond["any"])
+            found, box = self._found, self._found_box
+            matched = False
+            try:
+                for child in cond["any"]:
+                    self._found, self._found_box = found, box
+                    if self._match(child, img):
+                        matched = True
+                        return True
+                return False
+            finally:
+                if not matched:
+                    self._found, self._found_box = found, box
         if "not" in cond:
-            return not self._match(cond["not"], img)
+            found, box = self._found, self._found_box
+            try:
+                return not self._match(cond["not"], img)
+            finally:
+                # A negative condition can guard a positive target, but it
+                # cannot supply a target of its own, even on partial matches.
+                self._found, self._found_box = found, box
         if "text" in cond:
             return self._match_text(cond, img)
         if "text_param" in cond:
@@ -588,7 +612,8 @@ class Runner:
                 raise
             self._text_cache[key] = boxes
         words = cond.get("text")
-        hit = find_text(boxes, words if words not in (None, "") else None, cond.get("pattern"))
+        hit = find_text(boxes, words if words not in (None, "") else None,
+                        cond.get("pattern"), cond.get("pick", "first"))
         if hit is None:
             return False
         text, cx, cy = hit
@@ -612,26 +637,153 @@ class Runner:
         }
 
     def diagnose_frame(self, img: np.ndarray) -> list[dict]:
-        """Per state (and per blocker): does it match, and for colour conditions the fraction of
-        matching points. Variables start at the workflow's initial values, as at the start of a
-        run, so conditions such as ``runs < max_runs`` can be evaluated."""
+        """Report matches and the first executable state without sending input.
+
+        Later matches are alternatives for inspection. Their condition writes
+        must not change the variables used to select the actual first state.
+        Blockers are considered only when no workflow state matches.
+        """
+        if not isinstance(img, np.ndarray) or img.ndim != 3 or img.shape[2] != 3 or not img.size:
+            raise WorkflowError("诊断需要有效的 BGR 图片")
+        saved_vars, saved_found, saved_box = self.vars, self._found, self._found_box
         if not self.vars:
-            self.vars = {**(self.wf.raw.get("vars") or {}), "elapsed_s": 0, "elapsed_ms": 0, "actions": 0}
+            self.vars = {**(self.wf.raw.get("vars") or {}), **self.initial_vars,
+                         "elapsed_s": 0, "elapsed_ms": 0, "actions": 0}
+        else:
+            self.vars = copy.deepcopy(self.vars)
         out = []
+        selected = None
+        execution_error = False
+        active_call = self._navigation_call[1] if self._navigation_call else None
         items = [(st, False) for st in self.wf.states] + [(b, True) for b in self.wf.blockers]
-        for st, is_blocker in items:
-            cond = st["when"]
-            info = {"id": ("blocker:" + st["id"]) if is_blocker else st["id"], "match": False}
-            self._found = None
-            self._found_box = None
-            try:
-                info["match"] = self._match(cond, img)
-            except Exception as e:  # noqa: BLE001
-                info["error"] = str(e)
-            if "colors" in cond:
-                info["score"] = round(color_score(img, cond["colors"], self.wf.similarity), 2)
-            out.append(info)
+        try:
+            for st, is_blocker in items:
+                cond = st["when"]
+                eligible = is_blocker or self._navigation_call_states.get(st["id"]) == active_call
+                info = {"id": ("blocker:" + st["id"]) if is_blocker else st["id"],
+                        "match": False, "eligible": eligible, "selected": False,
+                        "shadowed": False, "click_targets": [], "action_preview": []}
+                baseline = copy.deepcopy(self.vars)
+                diagnostic_only = selected is not None or execution_error or not eligible
+                self._found = self._found_box = None
+                try:
+                    info["match"] = self._match(cond, img)
+                except Exception as e:  # noqa: BLE001
+                    info["error"] = str(e)
+                    if not diagnostic_only:
+                        execution_error = True
+                if info["match"]:
+                    info["found"] = list(self._found) if self._found is not None else None
+                    info["found_box"] = list(self._found_box) if self._found_box is not None else None
+                    if not diagnostic_only:
+                        info["selected"] = True
+                        selected = info["id"]
+                    else:
+                        info["shadowed"] = selected is not None
+                    if not is_blocker:
+                        info["action_preview"], info["click_targets"] = self._preview_actions(st, img)
+                if "colors" in cond:
+                    info["score"] = round(color_score(img, cond["colors"], self.wf.similarity), 2)
+                if diagnostic_only:
+                    self.vars = baseline
+                out.append(info)
+        finally:
+            self.vars, self._found, self._found_box = saved_vars, saved_found, saved_box
         return out
+
+    def _preview_actions(self, state, img):
+        """Resolve local click geometry only. Dynamic actions remain deferred."""
+        from .schema import ACTION_KEYS
+        saved_vars, saved_frame = self.vars, self._frame
+        self.vars, self._frame = copy.deepcopy(self.vars), img
+        previews, targets = [], []
+        deferred = False
+        try:
+            for index, action in enumerate(state.get("do", [])):
+                kind = next((key for key in action if key in ACTION_KEYS), "unknown")
+                preview = {"action_index": index, "kind": kind}
+                previews.append(preview)
+                if deferred:
+                    preview["deferred"] = True
+                    continue
+                try:
+                    rects = []
+                    if kind == "set":
+                        self.vars.update({key: evaluate(str(value), self._env())
+                                          for key, value in action["set"].items()})
+                    elif kind == "inc":
+                        self.vars[action["inc"]] = self.vars.get(action["inc"], 0) + int(action.get("by", 1))
+                    elif kind == "click":
+                        rects = [self._rect(action["click"])]
+                    elif kind == "click_random":
+                        rects = action["click_random"]
+                    elif kind == "click_found":
+                        rects = [self._found_click_rect(action)]
+                    elif kind in ("stop", "fail"):
+                        preview["result"] = copy.deepcopy(action[kind])
+                        deferred = True
+                    elif kind not in ("log",):
+                        # A new frame, OCR, navigation or confirmation may
+                        # change later geometry. Do not predict those effects.
+                        preview["deferred"] = kind not in ("back", "wait", "wait_random")
+                        deferred = True
+                    for rect in rects:
+                        in_bounds = self._rect_in_bounds(rect, img)
+                        target = {"action_index": index, "kind": kind, "rect": list(rect),
+                                  "in_bounds": in_bounds}
+                        targets.append(target)
+                        if not in_bounds:
+                            preview["error"] = ("点击矩形越过当前画面，未发送输入："
+                                                   f"{list(rect)} / {img.shape[1]}x{img.shape[0]}")
+                    if rects:
+                        preview["rects"] = [list(rect) for rect in rects]
+                        if action.get("recheck"):
+                            preview["recheck_before_input"] = True
+                        # Every input can change the screen and later targets.
+                        deferred = True
+                except Exception as error:  # noqa: BLE001
+                    preview["error"] = str(error)
+                    deferred = True
+        finally:
+            self.vars, self._frame = saved_vars, saved_frame
+        return previews, targets
+
+    def _found_click_rect(self, action):
+        if self._found is None:
+            raise WorkflowError("click_found 前没有正向识别坐标")
+        x, y = self._found
+        if "projected_rect" in action:
+            from ..vision.regions import project_region
+            px, py, width, height = project_region(self._found_box, action["projected_rect"], self._frame)
+            return [px, py, px + width, py + height]
+        if action.get("use_match_size") or "oas_source" in action:
+            if self._found_box is None:
+                raise WorkflowError("use_match_size 需要当前命中的图片区域")
+            bx, by, width, height = self._found_box
+            frame_h, frame_w = self._frame.shape[:2]
+            if width <= 0 or height <= 0 or bx < 0 or by < 0 or bx + width > frame_w or by + height > frame_h:
+                raise RunFailure("recognition", "图片命中区域越过当前画面，未发送输入", self._current_state.get("id"))
+            return [bx, by, bx + width, by + height]
+        ox1, oy1, ox2, oy2 = action.get("offset", [0, 0, 20, 20])
+        return [x + ox1, y + oy1, x + ox2, y + oy2]
+
+    @staticmethod
+    def _rect_in_bounds(rect, frame) -> bool:
+        try:
+            x1, y1, x2, y2 = (int(value) for value in rect)
+            height, width = frame.shape[:2]
+        except (TypeError, ValueError, AttributeError):
+            return False
+        return 0 <= x1 <= x2 < width and 0 <= y1 <= y2 < height
+
+    def _checked_click_rect(self, rect, state_id: str):
+        if not self._rect_in_bounds(rect, self._frame):
+            shape = getattr(self._frame, "shape", ())
+            size = f"{shape[1]}x{shape[0]}" if len(shape) >= 2 else "unknown"
+            raise RunFailure("recognition",
+                             f"点击矩形越过当前画面，未发送输入：{list(rect)} / {size}",
+                             state_id)
+        return rect
 
     # ---------------------------------------------------------------- actions
     def _rect(self, v):
@@ -755,15 +907,15 @@ class Runner:
         if boundary:
             return boundary
         if "click_random" in action:
-            return self._input(st, action, lambda: self.ctl.click(random.choice(action["click_random"]), delay,
-                                                                 action.get("press_ms")))
+            target = random.choice(action["click_random"])
+            self._checked_click_rect(target, st["id"])
+            return self._input(st, action, lambda: self.ctl.click(target, delay, action.get("press_ms")))
         elif "click" in action:
-            target = self._rect(action["click"])
+            target = self._checked_click_rect(self._rect(action["click"]), st["id"])
             return self._input(st, action, lambda: self._oas_or_legacy_click(target, action, delay))
         elif "click_found" in action:
             if self._found is None:
                 raise WorkflowError(f"state {st['id']}: click_found 前没有 find/image 条件命中")
-            ox1, oy1, ox2, oy2 = action.get("offset", [0, 0, 20, 20])
             target = None
             point = None
             def prepare_found():
@@ -773,21 +925,7 @@ class Runner:
                 if self._found is None:
                     raise WorkflowError("重新核对后缺少点击位置")
                 point = self._found
-                x, y = point
-                if "projected_rect" in action:
-                    from ..vision.regions import project_region
-                    px, py, width, height = project_region(self._found_box, action["projected_rect"], self._frame)
-                    target = [px, py, px + width, py + height]
-                elif action.get("use_match_size") or "oas_source" in action:
-                    if self._found_box is None:
-                        raise WorkflowError("use_match_size 需要当前命中的图片区域")
-                    bx, by, width, height = self._found_box
-                    frame_h, frame_w = self._frame.shape[:2]
-                    if width <= 0 or height <= 0 or bx < 0 or by < 0 or bx + width > frame_w or by + height > frame_h:
-                        raise RunFailure("recognition", "图片命中区域越过当前画面，未发送输入", st["id"])
-                    target = [bx, by, bx + width, by + height]
-                else:
-                    target = [x + ox1, y + oy1, x + ox2, y + oy2]
+                target = self._checked_click_rect(self._found_click_rect(action), st["id"])
             end = self._input(st, action, lambda: self._oas_or_legacy_click(target, action, delay),
                               prepare=prepare_found)
             if end is None and "point_vars" in action:

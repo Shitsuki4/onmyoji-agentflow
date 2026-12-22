@@ -65,6 +65,14 @@ limits:
   no_progress_timeout_s: 600
   max_repeat: 20
 inline_resources:
+  探索地图界面_实机兼容:
+    type: colors
+    points: [[36, 36, '#f7e3a5'], [117, 26, '#f7efb5'], [1164, 25, '#d6b289'], [1223, 23, '#d6ad86'], [1165, 157, '#c4ae89']]
+    desc: MuMu 12 1280x720 探索地图兼容标记，避开动态角色或引导覆盖的像素点
+  探索地图界面_实机兼容_暗色:
+    type: colors
+    points: [[36, 36, '#b8a97a'], [117, 26, '#bbb289'], [1164, 25, '#a18566'], [1223, 23, '#9f8263'], [1165, 157, '#938363']]
+    desc: MuMu 12 1280x720 暗色探索地图兼容标记，来自稳定实机截图
   nav_raid:
     type: click
     rect: [266, 676, 296, 704]
@@ -727,7 +735,10 @@ states:
   when:
     all:
     - expr: runs < max_runs
-    - res: 探索地图界面
+    - any:
+      - res: 探索地图界面
+      - res: 探索地图界面_实机兼容
+      - res: 探索地图界面_实机兼容_暗色
   do:
   - click: nav_raid
     delay: 1500

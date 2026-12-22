@@ -941,6 +941,8 @@ def serve_stdio(server: MCPServer, inp=None, out=None, workers: int = 8) -> None
                     pool.submit(run, m)
     finally:
         schedule_stop.set()
+        if schedule_thread is not None:
+            schedule_thread.join(timeout=5)
         for slot in list(pending.values()):
             slot["closed"] = True
             slot["event"].set()
@@ -1068,8 +1070,11 @@ def serve_http(server: MCPServer, host: str, port: int, token: str | None = None
     schedule_stop = threading.Event()
     if (server.app.cfg["upstream"].get("schedule") or {}).get("enabled"):
         from .sync import schedule_loop
-        threading.Thread(target=schedule_loop, args=(server.app.sync, schedule_stop),
-                         daemon=True, name="mcp-http-sync-schedule").start()
+        schedule_thread = threading.Thread(target=schedule_loop, args=(server.app.sync, schedule_stop),
+                                           daemon=True, name="mcp-http-sync-schedule")
+        schedule_thread.start()
+    else:
+        schedule_thread = None
     real_port = httpd.server_address[1]
     shown = f"[{host.strip('[]')}]" if ":" in host else host
     print(f"MCP 服务已启动：http://{shown}:{real_port}/mcp  （只接受本机访问，Ctrl+C 退出）", file=sys.stderr)
@@ -1079,4 +1084,6 @@ def serve_http(server: MCPServer, host: str, port: int, token: str | None = None
         pass
     finally:
         schedule_stop.set()
+        if schedule_thread is not None:
+            schedule_thread.join(timeout=5)
         httpd.server_close()

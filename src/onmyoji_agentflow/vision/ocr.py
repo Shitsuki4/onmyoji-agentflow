@@ -357,14 +357,22 @@ def parse_oas_counter_remaining(text: str) -> int | None:
     return total - current if 0 <= current <= total and total > 0 else None
 
 
-def find_text(boxes: list[tuple[str, int, int]], words=None, pattern: str | None = None):
-    """First box whose text contains one of ``words`` (or matches ``pattern``): (text, cx, cy)."""
+def find_text(boxes: list[tuple[str, int, int]], words=None, pattern: str | None = None,
+              pick: str = "first"):
+    """Find a text box, optionally choosing the top or bottom match."""
     if isinstance(words, str):
         words = [words]
+    matches = []
     for text, cx, cy in boxes:
         t = text.replace(" ", "")
         if words and any(w in t for w in words):
-            return text, cx, cy
-        if pattern and re.search(pattern, t):
-            return text, cx, cy
-    return None
+            matches.append((text, cx, cy))
+        elif pattern and re.search(pattern, t):
+            matches.append((text, cx, cy))
+    if not matches:
+        return None
+    if pick in ("last", "bottom"):
+        return max(matches, key=lambda row: (row[2], row[1]))
+    if pick == "top":
+        return min(matches, key=lambda row: (row[2], row[1]))
+    return matches[0]

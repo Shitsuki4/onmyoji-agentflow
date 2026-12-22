@@ -49,8 +49,11 @@ def test_catalog_all_entries_and_transitive_dependencies_are_inert(tmp_path, mon
     entry = entries(converted)["oas:Demo"]
     assert "tasks/Component/Shared/worker.py" in entry["files"]
     assert "tasks/Demo/config.py" in entry["files"]
-    assert (converted / "programs/src/tasks/Other/script_task.py.txt").is_file()
-    assert "must never execute" in (converted / "programs/src/tasks/Other/script_task.py.txt").read_text()
+    other = entries(converted)["oas:Other"]
+    digest = other["source_objects"]["tasks/Other/script_task.py"]
+    source_object = converted / "programs/objects" / f"{digest}.txt"
+    assert source_object.is_file()
+    assert "must never execute" in source_object.read_text()
     monkeypatch.chdir(tmp_path)
     assert build_catalog("oas", Path("oas"), Path("converted"))["tasks"] == 2
 
@@ -69,6 +72,51 @@ def test_fingerprint_tracks_dependencies_and_config_not_unrelated_commits(tmp_pa
     put(root / "tasks/Demo/config.py", "enabled = True\n")
     build_catalog("oas", root, converted)
     assert entries(converted)["oas:Demo"]["fingerprint"] != after["oas:Demo"]["fingerprint"]
+
+
+def test_content_addressed_sources_survive_upstream_refresh(tmp_path):
+    root, converted = upstream(tmp_path)
+    build_catalog("oas", root, converted, "a" * 40)
+    before = entries(converted)["oas:Demo"]
+    old_digest = before["source_objects"]["tasks/Component/Shared/worker.py"]
+    workspace = tmp_path / "workspace"
+    old_programs = workspace / "resources/upstream/oas/programs"
+    old_programs.parent.mkdir(parents=True)
+    import shutil
+    shutil.copytree(converted / "programs", old_programs)
+    put(workspace / "workflows/oas_Demo.yaml", dump_yaml({
+        "source": {"origin": "oas", "source_objects": {
+            "tasks/Component/Shared/worker.py": old_digest}},
+    }))
+
+    put(root / "tasks/Component/Shared/worker.py", "x = 99\n")
+    build_catalog("oas", root, converted, "b" * 40, previous=workspace)
+    after = entries(converted)["oas:Demo"]
+
+    assert after["source_objects"]["tasks/Component/Shared/worker.py"] != old_digest
+    assert (converted / "programs/objects" / f"{old_digest}.txt").read_text() == "x = 1\n"
+    assert (converted / "programs/objects" / f"{after['source_objects']['tasks/Component/Shared/worker.py']}.txt").read_text() == "x = 99\n"
+
+
+def test_sync_conversion_carries_forward_previous_source_objects(tmp_path):
+    previous_root = tmp_path / "previous"
+    previous = previous_root / "resources/upstream/oas/programs/objects"
+    previous.mkdir(parents=True, exist_ok=True)
+    object_path = previous / ("a" * 64 + ".txt")
+    object_path.write_text("pinned old source\n", encoding="utf-8")
+    put(previous_root / "workflows/oas_Demo.yaml", dump_yaml({
+        "source": {"origin": "oas", "source_objects": {"old.py": "a" * 64}},
+    }))
+    from onmyoji_agentflow.sync import convert_sources
+    from onmyoji_agentflow.sync import Fetched
+    upstream_root, converted = upstream(tmp_path)
+    put(upstream_root / "tasks/Component/Shared/worker.py", "x = 2\n")
+    fetched = {"oas": Fetched("oas", upstream_root, "b" * 40, "local")}
+
+    _prefixes, errors, _report = convert_sources(fetched, converted, previous=previous_root)
+
+    assert not errors
+    assert (converted / "resources/upstream/oas/programs/objects" / object_path.name).read_text() == "pinned old source\n"
 
 
 def test_assttyys_schemes_and_unreferenced_components_all_indexed(tmp_path):
@@ -216,6 +264,20 @@ def test_external_proposal_cannot_hide_incomplete_source_dependencies(app):
     assert not app.store.query("SELECT * FROM changes")
 
 
+def test_external_proposal_blocks_incomplete_conversion_even_with_valid_candidate(app):
+    row = app.programs._job(job(app)["id"])
+    entry = json.loads(row["entry"])
+    entry["conversion_status"] = "incomplete"
+    app.store.execute("UPDATE program_jobs SET entry=? WHERE id=?", (json.dumps(entry), row["id"]))
+
+    result = app.programs.propose(row["id"], reply())
+
+    assert result["status"] == "blocked"
+    assert "资源转换不完整" in result["message"]
+    assert app.programs._job(row["id"])["status"] == "blocked"
+    assert not app.store.query("SELECT * FROM changes")
+
+
 def test_audit_reads_immutable_candidate_commit_after_branch_cleanup(app):
     result = app.programs.propose(job(app)["id"], reply())
     change = app.store.query("SELECT branch FROM changes WHERE id=?", (result["change_id"],))[0]
@@ -273,7 +335,14 @@ def test_large_input_is_not_truncated_or_sent(app):
 def test_large_program_uses_bounded_retrieval_and_keeps_transcript(app):
     entry = app.programs.source(job(app)["id"])["entry"]
     shared = "tasks/Component/Shared/worker.py"
-    put(app.ws.path / "resources/upstream/oas/programs/src" / (shared + ".txt"), "x = 1\n" + "# shared code\n" * 2000)
+    large_source = "x = 1\n" + "# shared code\n" * 2000
+    digest = hashlib.sha256(large_source.encode()).hexdigest()
+    put(app.ws.path / "resources/upstream/oas/programs/objects" / f"{digest}.txt", large_source)
+    index_path = app.ws.path / "resources/upstream/oas/programs/index.yaml"
+    index = load_yaml(index_path)
+    catalog_entry = next(row for row in index["entries"] if row["id"] == entry["id"])
+    catalog_entry.setdefault("source_objects", {})[shared] = digest
+    put(index_path, dump_yaml(index))
     app.ws.git("add", "-A")
     app.ws.git("commit", "-qm", "large source fixture")
     app.programs.index(app.ws.path, "main")
@@ -347,7 +416,9 @@ def test_plan_accepts_namespaced_program_and_does_not_modify_input():
         load_plan({"items": [{"program": "oas:Duel", "workflow": "arbitrary"}]})
 
 
-def test_pending_program_preview_and_runner_skip_without_navigation(app, tmp_path):
+def test_pending_program_preview_and_runner_skip_without_navigation(app, tmp_path, monkeypatch):
+    # This test concerns blocked-plan behavior, not scheduled upstream fetches.
+    monkeypatch.setattr(app.sync, "due", lambda: False)
     plan = {"task_aware": False, "home_between": True, "items": [{"program": "oas:Demo"}]}
     preview = app.plans.preview(path=plan)
     assert preview["items"][0]["status"] == "blocked"
@@ -385,6 +456,9 @@ def test_runtime_error_and_timeout_create_durable_handoff_without_repair(tmp_pat
     assert handoff["status"] == "pending"
     assert Path(handoff["packet"]["screenshot"]).is_file()
     assert handoff["packet"]["workflow_yaml"]
+    # Runs persist a JSON summary and global events. There is no per-run log_path column.
+    assert handoff["packet"]["run_log"] is None
+    assert handoff["packet"]["run_summary"]["failure_kind"] == expected
     if kind == "error":
         assert handoff["packet"]["failure"]["failed_state"] == "prepare"
     assert len(a.handoffs.list()) == 1
@@ -392,6 +466,7 @@ def test_runtime_error_and_timeout_create_durable_handoff_without_repair(tmp_pat
 
 def test_plan_stops_on_handoff_before_starting_next_workflow(tmp_path):
     a = failing_app(tmp_path)
+    a.sync.due = lambda: False
     plan = load_plan({"home_between": False, "task_aware": False,
                       "items": [{"workflow": "broken"}, {"workflow": "home"}]})
     runner = Marathon(a, "main", plan, tmp_path / "run", max_rounds=1)

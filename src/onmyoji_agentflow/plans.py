@@ -34,7 +34,7 @@ class Plans:
             try:
                 workflow = self.app.supervisor.load(item["workflow"])
                 from .programs import assert_current
-                assert_current(workflow, self.app.ws.path)
+                stale_source = assert_current(workflow, self.app.ws.path, allow_stale=True) is False
                 params, reason = runner.item_params(item)
                 row["checkpoint"] = runner._checkpoint(item)
                 if runner._done_for_period(item):
@@ -57,6 +57,9 @@ class Plans:
                     continue
                 row["params"] = workflow.validate_params(params)
                 row["status"] = "ready"
+                if stale_source:
+                    row["translation_fallback"] = True
+                    row["translation_note"] = "当前来源目录与已发布版本不同，继续使用已有可运行版本"
                 index = plan["items"].index(item)
                 checkpoint = runner._checkpoint(item)
                 next_at = max(
@@ -82,12 +85,14 @@ class Plans:
             except (WorkflowError, OSError, ValueError) as error:
                 row.update(status="blocked", reason=str(error))
                 if item.get("program") and row.get("translation"):
-                    row["reason"] = "上游脚本尚未通过完整转换与审批：" + str(row["translation"])
+                    row["reason"] = f"上游脚本没有可加载的已发布版本（转换状态 {row['translation']['status']}）。{error}"
             rows.append(row)
         pending = self.app.store.query("SELECT id FROM changes WHERE workflow='upstream-sync' AND status IN ('proposed','waiting_user')")
+        auto_publish = bool((self.app.cfg.get("upstream") or {}).get("auto_publish", True))
         startup = {"sync_before_start": bool(plan.get("sync_before_start")),
                    "pending_upstream_changes": [row["id"] for row in pending],
-                   "status": "blocked" if plan.get("sync_before_start") and pending else
+                   "warnings": ["仍有上游候选待处理，将使用已有可运行版本"] if auto_publish and pending else [],
+                   "status": "blocked" if plan.get("sync_before_start") and pending and not auto_publish else
                              "check_on_start" if plan.get("sync_before_start") else "ready"}
         return {"plan": plan, "items": rows, "instance": instance, "startup": startup,
                 "runtime": self.app.supervisor.runtime_status(instance)}

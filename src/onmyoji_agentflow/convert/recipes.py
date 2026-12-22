@@ -273,7 +273,9 @@ class Builder:
 
     def ass(self, fid):
         path = next(path for path in self.entry["entry_files"] if re.search(rf"/{fid:03d}[^/]*\.ts$", path))
-        snapshot = self.root / f"resources/upstream/assttyys/programs/src/{path}.txt"
+        digest = (self.entry.get("source_objects") or {}).get(path)
+        snapshot = (self.root / f"resources/upstream/assttyys/programs/objects/{digest}.txt" if digest else
+                    self.root / f"resources/upstream/assttyys/programs/src/{path}.txt")
         colors = load_yaml(self.root / "resources/upstream/assttyys/colors.yaml")["resources"]
         doc = convert_func(snapshot, colors)
         if doc.get("parse_error"):

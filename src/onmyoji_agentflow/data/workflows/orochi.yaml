@@ -32,6 +32,14 @@ limits:
   no_progress_timeout_s: 600
   max_repeat: 20
 inline_resources:
+  探索地图界面_实机兼容:
+    type: colors
+    points: [[36, 36, '#f7e3a5'], [117, 26, '#f7efb5'], [1164, 25, '#d6b289'], [1223, 23, '#d6ad86'], [1165, 157, '#c4ae89']]
+    desc: MuMu 12 1280x720 探索地图兼容标记，避开动态角色或引导覆盖的像素点
+  探索地图界面_实机兼容_暗色:
+    type: colors
+    points: [[36, 36, '#b8a97a'], [117, 26, '#bbb289'], [1164, 25, '#a18566'], [1223, 23, '#9f8263'], [1165, 157, '#938363']]
+    desc: MuMu 12 1280x720 暗色探索地图兼容标记，来自稳定实机截图
   nav_soul:
     type: click
     rect: [165, 676, 195, 704]
@@ -404,6 +412,7 @@ states:
   when:
     all:
     - colors: &id003 [[1011, 595, '#e3d7c2'], [1012, 668, '#e7dac3'], [964, 591, '#543825'], [1149, 585, '#5b3d2d'], [1188, 588, '#e2d5c1'], [1153, 679, '#392418']]
+    - expr: layer == 0 or layer_set == 1
     - expr: runs >= max_runs and (pending == 0 or started == 1)
   do:
   - set: &id002
@@ -425,6 +434,7 @@ states:
   when:
     all:
     - colors: &id004 [[1059, 583, '#5d402e'], [1095, 592, '#e1d6c0'], [1140, 586, '#553b2c'], [1056, 673, '#392318'], [1100, 676, '#e3d9c2']]
+    - expr: layer == 0 or layer_set == 1
     - expr: runs >= max_runs and (pending == 0 or started == 1)
   do:
   - set: *id002
@@ -443,6 +453,7 @@ states:
   when:
     all:
     - colors: &id006 [[1056, 566, '#533522'], [1144, 564, '#59392a'], [1064, 606, '#e3d7c2'], [1142, 605, '#e5d9c4'], [1059, 651, '#392418']]
+    - expr: layer == 0 or layer_set == 1
     - expr: runs >= max_runs and (pending == 0 or started == 1)
   do:
   - set: *id002
@@ -455,12 +466,28 @@ states:
   max_repeat: 2
   on_repeat: stop
   repeat_reason: 挑战次数已打满，停止
+- id: layer_selection_required
+  desc: 指定御魂层未识别，阻止挑战当前选中层
+  when:
+    all:
+    - any:
+      - colors: *id003
+      - colors: *id004
+      - colors: *id006
+    - expr: layer > 0 and layer_set == 0
+  do:
+  - stop:
+      reason: 未识别到指定御魂层，已阻止挑战当前选中层
+      result: blocked
+      verified: false
+  max_repeat: 1
 - id: challenge_0
   desc: 挑战界面，点挑战
   from: 'assttyys 006 #0'
   when:
     all:
     - colors: *id003
+    - expr: layer == 0 or layer_set == 1
     - expr: runs < max_runs or (pending == 1 and started == 0)
   do:
   - set: *id002
@@ -484,6 +511,7 @@ states:
   when:
     all:
     - colors: *id004
+    - expr: layer == 0 or layer_set == 1
     - expr: runs < max_runs or (pending == 1 and started == 0)
   do:
   - set: *id002
@@ -505,6 +533,7 @@ states:
   when:
     all:
     - colors: *id006
+    - expr: layer == 0 or layer_set == 1
     - expr: runs < max_runs or (pending == 1 and started == 0)
   do:
   - set: *id002
@@ -551,7 +580,10 @@ states:
   when:
     all:
     - expr: runs < max_runs
-    - res: 探索地图界面
+    - any:
+      - res: 探索地图界面
+      - res: 探索地图界面_实机兼容
+      - res: 探索地图界面_实机兼容_暗色
   do:
   - click: nav_soul
     delay: 1500

@@ -24,7 +24,164 @@ from ..runtime import WorkspaceLease
 from ..workflow.schema import bundled_dir
 
 GIT_ENV_ID = ["-c", "user.name=onmyoji-agentflow", "-c", "user.email=agent@onmyoji-agentflow.invalid",
-              "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"]
+              "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false", "-c", "core.longpaths=true"]
+
+
+def _state(raw: dict, state_id: str) -> dict | None:
+    return next((item for item in raw.get("states", []) if item.get("id") == state_id), None)
+
+
+def _migrate_daily_quests(raw: dict) -> bool:
+    state = _state(raw, "courtyard_done")
+    when = (state or {}).get("when")
+    if when != {"text": "式神录", "region": [1080, 640, 110, 55]}:
+        return False
+    state["when"] = {"all": [
+        {"expr": "opened >= 2"},
+        {"text": "式神录", "region": [1080, 640, 110, 55]},
+    ]}
+    return True
+
+
+def _migrate_daily_rewards(raw: dict) -> bool:
+    state = _state(raw, "open_friends")
+    when = (state or {}).get("when")
+    if not isinstance(when, dict) or "all" not in when:
+        return False
+    terms = when["all"]
+    if any(isinstance(item, dict) and item.get("expr") == "mail_done == 1" for item in terms):
+        return False
+    if not any(isinstance(item, dict) and item.get("expr") == "friend_done == 0" for item in terms):
+        return False
+    state["when"] = {"all": [{"expr": "mail_done == 1"}, *terms]}
+    return True
+
+
+def _migrate_exploration(raw: dict) -> bool:
+    state = _state(raw, "nav_courtyard_sakura")
+    when = (state or {}).get("when")
+    if not isinstance(when, dict) or "all" not in when:
+        return False
+    terms = when["all"]
+    if any(isinstance(item, dict) and "not" in item for item in terms):
+        return False
+    ids = {(item.get("text"), tuple(item.get("region", []))) for item in terms
+           if isinstance(item, dict) and "text" in item and "region" in item}
+    if {("加成", (345, 15, 80, 80)), ("召唤", (1000, 145, 150, 130)),
+        ("探索", (590, 120, 170, 135))} - ids:
+        return False
+    courtyard = {"all": [
+        {"text": "式神录", "region": [1080, 640, 110, 55]},
+        {"text": "阴阳寮", "region": [515, 640, 120, 55]},
+    ]}
+    state["when"] = {"all": [terms[0], {"not": {"any": courtyard["all"]}}, *terms[1:]]}
+    return True
+
+
+def _migrate_courtyard_navigation(raw: dict) -> bool:
+    state = _state(raw, "courtyard")
+    when = (state or {}).get("when")
+    canonical = [
+        {"text": "式神录", "region": [1080, 640, 110, 55]},
+        {"text": "阴阳寮", "region": [515, 640, 120, 55]},
+        {"text": "探索", "region": [560, 110, 200, 180]},
+    ]
+    if when == {"text": "探索", "region": [560, 110, 200, 180]}:
+        state["when"] = {"all": canonical}
+        return True
+    if when == {"all": [canonical[2], canonical[0], canonical[1]]}:
+        state["when"] = {"all": canonical}
+        return True
+    return False
+
+
+_EXPLORE_MAP_RESOURCE_NAMES = (
+    "探索地图界面",
+    "探索地图界面_实机兼容",
+    "探索地图界面_实机兼容_暗色",
+)
+_EXPLORE_MAP_COMPAT_RESOURCES = {
+    "探索地图界面_实机兼容": {
+        "type": "colors",
+        "points": [[36, 36, "#f7e3a5"], [117, 26, "#f7efb5"],
+                   [1164, 25, "#d6b289"], [1223, 23, "#d6ad86"],
+                   [1165, 157, "#c4ae89"]],
+        "desc": "MuMu 12 1280x720 探索地图兼容标记，避开动态角色或引导覆盖的像素点",
+    },
+    "探索地图界面_实机兼容_暗色": {
+        "type": "colors",
+        "points": [[36, 36, "#b8a97a"], [117, 26, "#bbb289"],
+                   [1164, 25, "#a18566"], [1223, 23, "#9f8263"],
+                   [1165, 157, "#938363"]],
+        "desc": "MuMu 12 1280x720 暗色探索地图兼容标记，来自稳定实机截图",
+    },
+}
+_LEGACY_HOME_EXPLORE_COLORS = [
+    [29, 672, "#615a77"], [54, 60, "#dec38c"], [124, 26, "#f7eeb5"],
+    [1163, 22, "#d7b288"], [1223, 21, "#d4ae84"],
+]
+
+
+def _normalize_explore_map_condition(condition):
+    """Add all known exploration-map variants to an existing condition tree.
+
+    This only rewrites exact resource predicates.  It leaves OCR, colors,
+    expressions, actions, and user-defined resources unchanged.
+    """
+    if isinstance(condition, list):
+        return [_normalize_explore_map_condition(item) for item in condition]
+    if not isinstance(condition, dict):
+        return condition
+    if set(condition) == {"res"} and condition["res"] in _EXPLORE_MAP_RESOURCE_NAMES:
+        return {"any": [{"res": name} for name in _EXPLORE_MAP_RESOURCE_NAMES]}
+    if (set(condition) == {"any"} and isinstance(condition["any"], list)
+            and condition["any"]
+            and all(isinstance(item, dict) and set(item) == {"res"}
+                    and item["res"] in _EXPLORE_MAP_RESOURCE_NAMES for item in condition["any"])):
+        return {"any": [{"res": name} for name in _EXPLORE_MAP_RESOURCE_NAMES]}
+    out = dict(condition)
+    for key in ("all", "any"):
+        if key not in out or not isinstance(out[key], list):
+            continue
+        out[key] = [_normalize_explore_map_condition(item) for item in out[key]]
+    return out
+
+
+def _add_explore_map_compat_resources(raw: dict) -> bool:
+    """Upgrade old bundled workflows without replacing their user content."""
+    states = raw.get("states") or []
+    if not isinstance(states, list):
+        return False
+    changed = False
+    inline = raw.setdefault("inline_resources", {})
+    if not isinstance(inline, dict):
+        return False
+    for name, spec in _EXPLORE_MAP_COMPAT_RESOURCES.items():
+        if name in inline:
+            continue
+        inline[name] = spec
+        changed = True
+
+    for state in states:
+        if not isinstance(state, dict) or "when" not in state:
+            continue
+        before = state["when"]
+        after = _normalize_explore_map_condition(before)
+        if after != before:
+            state["when"] = after
+            changed = True
+
+    # Very old home.yaml represented the chapter map with only a light colour
+    # signature and had no named resource.  Preserve that signature as a
+    # fallback while adding the three resource alternatives.
+    home_state = _state(raw, "explore_chapter")
+    if home_state and home_state.get("when") == {"colors": _LEGACY_HOME_EXPLORE_COLORS}:
+        home_state["when"] = {"any": [
+            {"colors": _LEGACY_HOME_EXPLORE_COLORS},
+            *({"res": name} for name in _EXPLORE_MAP_RESOURCE_NAMES),
+        ]}
+        changed = True
+    return changed
 
 
 class Workspace:
@@ -139,6 +296,40 @@ class Workspace:
                 raw["desc"] = load_yaml(bundled)["desc"]
                 home.write_text(dump_yaml(raw), encoding="utf-8")
                 changed.append("workflows/home.yaml")
+
+        # Older installed workspaces contain the first generated versions of the
+        # courtyard entry states.  They are structurally recognizable, so update
+        # only those exact legacy forms.  A user-edited state has a different
+        # shape and is left untouched.
+        compatibility = {
+            "daily_quests.yaml": _migrate_daily_quests,
+            "daily_rewards.yaml": _migrate_daily_rewards,
+            "exploration.yaml": _migrate_exploration,
+            "delegation.yaml": _migrate_courtyard_navigation,
+            "regional_boss.yaml": _migrate_courtyard_navigation,
+        }
+        for name, migrate in compatibility.items():
+            target = self.path / "workflows" / name
+            if not target.is_file():
+                continue
+            raw = load_yaml(target)
+            if migrate(raw):
+                target.write_text(dump_yaml(raw), encoding="utf-8")
+                changed.append(f"workflows/{name}")
+
+        # The exploration-map palette changed on the real MuMu device.  Add
+        # compatibility resources and expand only exact old resource
+        # predicates.  The migration is deliberately limited to a clean main
+        # workspace above, so a user-edited workflow is never rewritten here.
+        for name in ("home.yaml", "daily_rewards.yaml", "exploration.yaml", "orochi.yaml", "realm_raid.yaml"):
+            target = self.path / "workflows" / name
+            if not target.is_file():
+                continue
+            raw = load_yaml(target)
+            if _add_explore_map_compat_resources(raw):
+                target.write_text(dump_yaml(raw), encoding="utf-8")
+                changed.append(f"workflows/{name}")
+        changed = list(dict.fromkeys(changed))
         if changed:
             self.git("add", "--", *changed)
             self.git("commit", "-q", "--only", "-m", "升级未知画面安全边界", "--", *changed)
@@ -251,6 +442,42 @@ class Workspace:
 
     def delete_branch(self, branch: str) -> None:
         self.git("branch", "-D", branch, check=False)
+
+    def revert_many(self, commits: list[str], message: str) -> str:
+        """Atomically revert a release's merge commits, newest first.
+
+        All inverse changes are prepared in an isolated worktree. A conflict
+        leaves main untouched, including when an earlier inverse succeeded.
+        """
+        commits = list(dict.fromkeys(commits))
+        if not commits:
+            raise AgentflowError("没有可回滚的发布提交")
+        if len(commits) == 1:
+            return self.revert(commits[0], message)
+        with WorkspaceLease(self.path):
+            self.require_clean()
+            branch = f"rollback/release-{time.time_ns()}"
+            with tempfile.TemporaryDirectory(prefix="oaf-rollback-") as temporary:
+                target = Path(temporary) / "workspace"
+                self.git("worktree", "add", "-q", "-b", branch, str(target), "main")
+                isolated = Workspace(target)
+                try:
+                    for commit in commits:
+                        parents = isolated.git("rev-list", "--parents", "-n", "1", commit).split()
+                        args = ["revert", "--no-commit"]
+                        if len(parents) > 2:
+                            args += ["-m", "1"]
+                        isolated.git(*args, commit)
+                    isolated.git("commit", "-q", "-m", message)
+                    self.git("checkout", "-q", "main")
+                    self.git("merge", "-q", "--ff-only", branch)
+                    return self.head()
+                except AgentflowError as error:
+                    isolated.git("revert", "--abort", check=False)
+                    raise AgentflowError(f"发布回滚与后来的改动冲突，main 保持原样 {error}") from error
+                finally:
+                    self.git("worktree", "remove", "--force", str(target), check=False)
+                    self.delete_branch(branch)
 
     def log(self, n: int = 20) -> list[str]:
         out = self.git("log", f"-{n}", "--format=%h %ad %s", "--date=format:%m-%d %H:%M", "main")

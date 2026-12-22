@@ -437,6 +437,89 @@ def test_exploration_sakura_courtyard_targets_explore_not_other_lanterns():
     assert result.history[0][1] == "nav_courtyard_sakura"
     assert len(dev.inputs) == 1 and 663 <= dev.inputs[0][1] <= 687
 
+
+def test_normal_courtyard_does_not_match_sakura_navigation_branch():
+    wf = load_workflow(WF_DIR / "exploration.yaml")
+    img = frame_for(wf, "nav_courtyard_sakura")
+    # Add the normal courtyard markers to the source-specific frame. This is
+    # the observed overlap on the current MuMu courtyard screenshot.
+    from helpers import register_texts
+    register_texts(img, [
+        ("加成", 385, 55), ("召唤", 1075, 210), ("探索", 675, 187),
+        ("式神录", 1135, 667), ("阴阳寮", 575, 667),
+    ])
+    r = Runner(wf, Controller(ReplayDevice([img]), observe=True),
+               text_reader=fake_text_reader)
+    r.vars = {**(wf.raw.get("vars") or {}), "elapsed_s": 0, "actions": 0,
+              **wf.param_defaults()}
+    sakura = next(s for s in wf.states if s["id"] == "nav_courtyard_sakura")
+    assert r._match(sakura["when"], img) is False
+
+
+def test_sakura_navigation_is_excluded_by_either_normal_courtyard_anchor():
+    wf = load_workflow(WF_DIR / "exploration.yaml")
+    sakura = next(s for s in wf.states if s["id"] == "nav_courtyard_sakura")
+    for anchor in (("式神录", 1135, 667), ("阴阳寮", 575, 667)):
+        img = register_texts(blank(), [
+            ("加成", 385, 55), ("召唤", 1075, 210), ("探索", 675, 187), anchor,
+        ])
+        runner = Runner(wf, Controller(ReplayDevice([img]), observe=True),
+                        text_reader=fake_text_reader)
+        runner.vars = {**(wf.raw.get("vars") or {}), "elapsed_s": 0, "actions": 0,
+                       **wf.param_defaults()}
+        assert runner._match(sakura["when"], img) is False
+
+
+def test_navigation_workflows_require_all_normal_courtyard_anchors():
+    from helpers import register_texts
+    for name in ("delegation", "regional_boss"):
+        wf = load_workflow(WF_DIR / f"{name}.yaml")
+        state = next(s for s in wf.states if s["id"] == "courtyard")
+        runner = Runner(wf, Controller(ReplayDevice([blank()]), observe=True),
+                        text_reader=fake_text_reader)
+        runner.vars = {**(wf.raw.get("vars") or {}), "elapsed_s": 0, "actions": 0,
+                       **wf.param_defaults()}
+        for missing in (("式神录", 1135, 667), ("阴阳寮", 575, 667)):
+            img = register_texts(blank(), [("探索", 675, 187),
+                                           (missing[0], missing[1], missing[2])])
+            assert runner._match(state["when"], img) is False, name
+        img = register_texts(blank(), [("探索", 675, 187),
+                                       ("式神录", 1135, 667),
+                                       ("阴阳寮", 575, 667)])
+        assert runner._match(state["when"], img) is True, name
+
+
+@pytest.mark.parametrize("name,params", [
+    ("delegation", {"task_name": "探索委派", "team_verified": True}),
+    ("regional_boss", {"boss_name": "大天狗", "difficulty_text": "普通"}),
+])
+def test_parameterized_courtyard_navigation_clicks_only_the_explore_lantern(name, params):
+    wf = load_workflow(WF_DIR / f"{name}.yaml")
+    img = register_texts(blank(), [
+        ("探索", 675, 187), ("式神录", 1135, 667), ("阴阳寮", 575, 667),
+    ])
+    device = ReplayDevice([img], advance_on_input=False)
+    runner = Runner(wf, Controller(device), params=params, max_actions=1,
+                    text_reader=fake_text_reader)
+    result = runner.run()
+    assert result.history[0][1] == "courtyard"
+    taps = [item for item in device.inputs if item[0] == "tap"]
+    assert len(taps) == 1
+    assert 560 <= taps[0][1] <= 760 and 110 <= taps[0][2] <= 300
+
+
+def test_daily_quests_does_not_stop_before_two_courtyard_attempts():
+    wf = load_workflow(WF_DIR / "daily_quests.yaml")
+    img = frame_for(wf, "courtyard_done")
+    r = Runner(wf, Controller(ReplayDevice([img]), observe=True),
+               text_reader=fake_text_reader)
+    r.vars = {**(wf.raw.get("vars") or {}), "elapsed_s": 0, "actions": 0,
+              **wf.param_defaults(), "opened": 1}
+    done = next(s for s in wf.states if s["id"] == "courtyard_done")
+    assert r._match(done["when"], img) is False
+    r.vars["opened"] = 2
+    assert r._match(done["when"], img) is True
+
 # --- account prerequisites (requires / blockers) -----------------------------------------------
 
 def _guild_wf():

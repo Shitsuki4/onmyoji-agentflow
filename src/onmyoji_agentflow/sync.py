@@ -30,8 +30,10 @@ header and each source folder gets the upstream LICENSE file.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -44,11 +46,11 @@ from pathlib import Path
 from .errors import AgentflowError, BudgetExceeded, LLMError, WorkflowError
 from .llm import image_to_data_url, parse_json_reply
 from .log import logger
-from .runtime import FileMutex
-from .supervisor.repair import apply_ops, classify
+from .runtime import DeviceBusy, FileMutex
+from .supervisor.repair import apply_ops, classify, sensitive_preserved
 from .supervisor.replay import load_cases, run_cases
 from .supervisor.supervisor import NEEDS_CONFIRM_MERGE, SYSTEM_PROMPT
-from .workflow.schema import SENSITIVE, bundled_dir, load_workflow
+from .workflow.schema import SENSITIVE, bundled_dir, expand_workflow, load_workflow
 from .yamlio import dump_yaml, load_yaml
 
 def _converter_version() -> str:
@@ -57,6 +59,7 @@ def _converter_version() -> str:
     ``oaf sync`` even when upstream has no new commits. Line endings are normalised because a
     Windows git checkout may turn them into CRLF."""
     h = hashlib.sha256()
+    h.update(b"selective-upstream-conversion-v2")
     for f in sorted((Path(__file__).parent / "convert").glob("*.py")):
         h.update(f.name.encode())
         h.update(f.read_bytes().replace(b"\r\n", b"\n"))
@@ -220,13 +223,106 @@ def _copy_license(src_root: Path, dest: Path, name: str) -> None:
                                   encoding="utf-8")
 
 
-def convert_sources(fetched: dict[str, Fetched], out: Path) -> tuple[dict, list[str], dict]:
+def _accepts_keyword(function, name: str) -> bool:
+    try:
+        parameters = inspect.signature(function).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(parameter.name == name or parameter.kind == inspect.Parameter.VAR_KEYWORD
+               for parameter in parameters)
+
+
+def _catalog_entries(previous: Path | None, source: str) -> dict[str, dict]:
+    if previous is None:
+        return {}
+    path = Path(previous) / UP / source / "programs" / "index.yaml"
+    document = load_yaml(path) if path.is_file() else {}
+    return {entry["id"]: entry for entry in (document or {}).get("entries") or []
+            if isinstance(entry, dict) and entry.get("id")}
+
+
+def _copy_assttyys_previous_funcs(previous: Path | None, source_root: Path, destination: Path,
+                                  catalog: dict[str, dict]) -> tuple[set[int], set[int]]:
+    from .convert.programs import assttyys_builder_fingerprint, assttyys_func_fingerprint
+    from .convert.assttyys import convert_colors
+    color_definitions = convert_colors(source_root / "src" / "common")
+    color_names = set(color_definitions)
+    current = {}
+    for script in sorted((source_root / "src" / "common" / "funcList").glob("*.ts")):
+        match = re.search(r"\bid\s*=\s*(\d+)\s*;", script.read_text(encoding="utf-8-sig"))
+        if match:
+            current[int(match[1])] = script
+    changed, unchanged = set(), set()
+    old_ids = {int(key.split(":")[-1]) for key in catalog if key.startswith("assttyys:func:")
+               and "#" not in key and key.split(":")[-1].isdigit()}
+    deleted = old_ids - set(current)
+    changed.update(deleted)
+    old_root = Path(previous) / UP / "assttyys" if previous else None
+    for fid, script in current.items():
+        old = catalog.get(f"assttyys:func:{fid:03d}") or {}
+        fingerprint = hashlib.sha256(
+            (assttyys_func_fingerprint(source_root, script, color_names, color_definitions) + ":"
+             + assttyys_builder_fingerprint()).encode()).hexdigest()
+        if previous and old.get("input_fingerprint") == fingerprint:
+            old_path = old_root / "funcs" / f"{fid:03d}.yaml"
+            if old_path.is_file():
+                target = destination / "funcs" / old_path.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(old_path, target)
+                unchanged.add(fid)
+                continue
+        changed.add(fid)
+    return changed, unchanged
+
+
+def _copy_oas_previous_tasks(previous: Path | None, source_root: Path, destination: Path,
+                              catalog: dict[str, dict]) -> tuple[list[str], list[str], bool]:
+    from .convert.oas import task_candidates
+    from .convert.programs import oas_navigation_fingerprint, oas_task_fingerprint
+    current, selected, unchanged = [], [], []
+    old_root = Path(previous) / UP / "oas" if previous else None
+    tasks_dir = source_root / "tasks"
+    for task_dir, name in task_candidates(tasks_dir):
+        if not any(task_dir.rglob("*.json")):
+            continue
+        current.append(name)
+        old = catalog.get(f"oas:{name}") or {}
+        fingerprint = oas_task_fingerprint(source_root, task_dir, old.get("resource_files") or [])
+        if previous and old.get("input_fingerprint") == fingerprint:
+            old_yaml = old_root / f"{name}.yaml"
+            old_images = old_root / "images" / name
+            if old_yaml.is_file():
+                target = destination / old_yaml.name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(old_yaml, target)
+                if old_images.is_dir():
+                    shutil.copytree(old_images, destination / "images" / name, dirs_exist_ok=True)
+                unchanged.append(name)
+                continue
+        selected.append(name)
+    current_nav_available = any((tasks_dir / "GameUi" / filename).is_file()
+                                for filename in ("default_pages.py", "page.py"))
+    old_nav_available = bool(previous and (Path(previous) / UP / "oas" / "navigation.yaml").is_file())
+    navigation_entry = next((entry for entry in catalog.values() if entry.get("navigation_fingerprint")), None)
+    navigation_changed = current_nav_available != old_nav_available
+    if current_nav_available and old_nav_available:
+        navigation_changed = (not navigation_entry or
+                              navigation_entry.get("navigation_fingerprint") != oas_navigation_fingerprint(source_root))
+    if previous and old_nav_available and not navigation_changed:
+        old_navigation = Path(previous) / UP / "oas" / "navigation.yaml"
+        target_navigation = destination / "navigation.yaml"
+        target_navigation.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(old_navigation, target_navigation)
+    return selected, unchanged, navigation_changed
+
+
+def convert_sources(fetched: dict[str, Fetched], out: Path, *, previous: Path | None = None) -> tuple[dict, list[str], dict]:
     """Run the converters into ``out`` (a workspace-shaped folder).
 
     Returns (replaced prefixes -> source name, errors, report). A prefix is only replaced when its
     converter succeeded; everything else keeps the version on main."""
     from .convert import assttyys, oas
-    from .convert.build_mvp import build_all
+    from .convert.build_mvp import BUILDERS, build_all, changed_generated_names
     prefixes: dict[str, str] = {}
     errors: list[str] = []
     report: dict = {}
@@ -234,9 +330,42 @@ def convert_sources(fetched: dict[str, Fetched], out: Path) -> tuple[dict, list[
         src = fetched["assttyys"].path
         dest = out / UP / "assttyys"
         try:
-            r = assttyys.convert(src, dest)
+            old_catalog = _catalog_entries(previous, "assttyys")
+            changed_funcs, unchanged_funcs = _copy_assttyys_previous_funcs(previous, src, dest, old_catalog)
+            convert_kwargs = {"func_ids": changed_funcs} if _accepts_keyword(assttyys.convert, "func_ids") else {}
+            r = assttyys.convert(src, dest, **convert_kwargs)
+            funcs_dir = dest / "funcs"
+            current_ids = {int(match.group(1)) for path in (src / "src/common/funcList").glob("*.ts")
+                           if (match := re.search(r"\bid\s*=\s*(\d+)\s*;",
+                                                  path.read_text(encoding="utf-8-sig")))}
+            for old_path in list(funcs_dir.glob("*.yaml")) if funcs_dir.is_dir() else []:
+                if old_path.stem.isdigit() and int(old_path.stem) not in current_ids:
+                    old_path.unlink()
+            r["converted_funcs"] = r["funcs"]
+            r["funcs"] = len(current_ids)
+            r["unchanged_funcs"] = sorted(unchanged_funcs)
+            r["converted_func_ids"] = sorted(changed_funcs & current_ids)
+            r["needs_translation"] = []
+            r["parse_errors"] = []
+            r["unknown_refs"] = []
+            r["unsupported"] = []
+            for func_path in sorted(funcs_dir.glob("*.yaml")) if funcs_dir.is_dir() else []:
+                func = load_yaml(func_path) or {}
+                prefix = f"{int(func.get('id', func_path.stem)):03d}"
+                if func.get("needs_translation"):
+                    r["needs_translation"].append(f"{int(func['id']):03d} {func.get('name', func_path.stem)}")
+                if func.get("parse_error"):
+                    r["parse_errors"].append(f"{prefix}: {func['parse_error']}")
+                if func.get("config_error"):
+                    r["parse_errors"].append(f"{prefix} config: {func['config_error']}")
+                r["unsupported"].extend(f"{prefix}: {message}" for message in func.get("unsupported") or [])
+                for operator in func.get("operators") or []:
+                    if operator.get("unknown_ref"):
+                        r["unknown_refs"].append(
+                            f"{prefix} operator {operator.get('index', '?')}: {operator['unknown_ref']}")
             from .convert.programs import build_catalog
-            r["programs"] = build_catalog("assttyys", src, dest, fetched["assttyys"].commit)
+            r["programs"] = build_catalog("assttyys", src, dest, fetched["assttyys"].commit,
+                                             previous=previous)
             _copy_license(src, dest, "assttyys")
             report["assttyys"] = r
             prefixes[f"{UP}/assttyys/"] = "assttyys"
@@ -246,25 +375,323 @@ def convert_sources(fetched: dict[str, Fetched], out: Path) -> tuple[dict, list[
         if f"{UP}/assttyys/" in prefixes:
             gen = out / GEN
             try:
-                build_all(dest, gen / "workflows")
+                old_colors = load_yaml(Path(previous) / UP / "assttyys" / "colors.yaml") if (
+                    previous and (Path(previous) / UP / "assttyys" / "colors.yaml").is_file()) else {}
+                old_schemes = load_yaml(Path(previous) / UP / "assttyys" / "schemes.yaml") if (
+                    previous and (Path(previous) / UP / "assttyys" / "schemes.yaml").is_file()) else {}
+                new_colors = load_yaml(dest / "colors.yaml") or {}
+                new_schemes = load_yaml(dest / "schemes.yaml") or {}
+                changed_color_names = {name for name, value in (new_colors.get("resources") or {}).items()
+                                       if value != ((old_colors or {}).get("resources") or {}).get(name)}
+                changed_color_names.update(set(((old_colors or {}).get("resources") or {})) -
+                                           set((new_colors.get("resources") or {})))
+                old_scheme_map = (old_schemes or {}).get("schemes") or {}
+                new_scheme_map = (new_schemes or {}).get("schemes") or {}
+                changed_funcs.update(fid for scheme in set(old_scheme_map) | set(new_scheme_map)
+                                     if old_scheme_map.get(scheme) != new_scheme_map.get(scheme)
+                                     for fid in (*old_scheme_map.get(scheme, []), *new_scheme_map.get(scheme, [])))
+                color_changed_funcs = {int(match.group(1))
+                                       for script in (src / "src/common/funcList").glob("*.ts")
+                                       if (match := re.search(r"\bid\s*=\s*(\d+)\s*;",
+                                                              script.read_text(encoding="utf-8-sig")))
+                                       and any(name in script.read_text(encoding="utf-8-sig")
+                                               for name in changed_color_names)}
+                changed_funcs.update(color_changed_funcs)
+                # A changed recognition name may be used by any component. The
+                # generated catalog records those references in each func YAML.
+                old_generated = Path(previous) / GEN / "workflows" if previous else None
+                if old_generated and old_generated.is_dir():
+                    for old_path in old_generated.glob("*.yaml"):
+                        target = gen / "workflows" / old_path.name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(old_path, target)
+                else:
+                    from .workflow.schema import bundled_dir
+                    for old_path in (bundled_dir() / "workflows").glob("*.yaml"):
+                        target = gen / "workflows" / old_path.name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(old_path, target)
+                from .workflow.schema import bundled_dir
+                bundled_workflows = bundled_dir() / "workflows"
+                for name in BUILDERS:
+                    target = gen / "workflows" / f"{name}.yaml"
+                    fallback = bundled_workflows / target.name
+                    if not target.is_file() and fallback.is_file():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(fallback, target)
+                has_generated_baseline = bool(old_generated and old_generated.is_dir()
+                                              and all((old_generated / f"{name}.yaml").is_file()
+                                                      for name in BUILDERS))
+                old_version_stale = any(
+                    (load_yaml(old_generated / f"{name}.yaml") or {}).get("source", {}).get("converter_version")
+                    != CONVERTER_VERSION
+                    for name in BUILDERS
+                    if old_generated and old_generated.is_dir() and (old_generated / f"{name}.yaml").is_file())
+                if previous:
+                    old_catalog = _catalog_entries(Path(previous), "assttyys")
+                    new_catalog = load_yaml(dest / "programs" / "index.yaml") or {}
+                    old_entry = next((entry for entry in old_catalog.values()
+                                      if entry.get("kind") == "component"), None)
+                    new_entry = next((entry for entry in new_catalog.get("entries", [])
+                                      if entry.get("kind") == "component"), None)
+                    if old_entry and new_entry and old_entry.get("input_fingerprint") != new_entry.get("input_fingerprint"):
+                        from .convert.programs import assttyys_builder_fingerprint
+                        current_builder = assttyys_builder_fingerprint()
+                        old_builder = old_entry.get("builder_fingerprint")
+                        if old_builder and old_builder != current_builder:
+                            old_version_stale = True
+                if old_version_stale:
+                    changed_funcs.update(current_ids)
+                builder_names = (sorted(BUILDERS) if old_version_stale or not has_generated_baseline else
+                                 sorted(changed_generated_names(changed_funcs, changed_color_names)))
+                # The workflow resource list is shared, but color definitions
+                # are pruned by the resource freezer. Rebuild a workflow when
+                # one of its referenced colors changed.
+                if changed_color_names and has_generated_baseline and not old_version_stale:
+                    from .convert.build_mvp import builder_color_dependencies
+                    color_affected = {name for name, resources in builder_color_dependencies(dest).items()
+                                      if resources & changed_color_names}
+                    builder_names = sorted(set(builder_names) | color_affected)
+                built = build_all(dest, gen / "workflows", names=builder_names,
+                                  existing=bool(old_generated and old_generated.is_dir()))
                 (gen / "resources" / "assttyys").mkdir(parents=True, exist_ok=True)
                 for fn in ("colors.yaml", "schemes.yaml"):
                     shutil.copyfile(dest / fn, gen / "resources" / "assttyys" / fn)
-                prefixes[f"{GEN}/"] = "assttyys"
+                # Each source owns its own generated files. A single-source
+                # sync must never replace another source's generated tree.
+                for path in built:
+                    prefixes[path.relative_to(out).as_posix()] = "assttyys"
+                prefixes[f"{GEN}/resources/assttyys/"] = "assttyys"
             except Exception as e:  # noqa: BLE001
                 errors.append(f"根据 assttyys 生成内置工作流失败（上游的功能编号或结构变了）：{type(e).__name__}: {e}")
                 report["build_traceback"] = traceback.format_exc()[-3000:]
+                # Keep the shipped recognition catalog when the fetched
+                # checkout is incomplete and cannot regenerate its workflows.
+                # The newly converted entries still win, while omitted entries
+                # remain available to the installed workflows.
+                new_colors = load_yaml(dest / "colors.yaml") or {}
+                old_entries = {}
+                old_color_paths = []
+                if previous is not None:
+                    old_color_paths.extend([Path(previous) / UP / "assttyys" / "colors.yaml",
+                                            Path(previous) / "resources" / "assttyys" / "colors.yaml"])
+                old_color_paths.append(bundled_dir() / "resources" / "assttyys" / "colors.yaml")
+                for old_colors_path in old_color_paths:
+                    if old_colors_path.is_file():
+                        old_entries.update((load_yaml(old_colors_path) or {}).get("resources") or {})
+                new_entries = new_colors.get("resources") or {}
+                if old_entries:
+                    new_colors["resources"] = {**old_entries, **new_entries}
+                    (dest / "colors.yaml").write_text(dump_yaml(new_colors), encoding="utf-8")
+                    generated_resources = gen / "resources" / "assttyys"
+                    generated_resources.mkdir(parents=True, exist_ok=True)
+                    for filename in ("colors.yaml", "schemes.yaml"):
+                        source_file = dest / filename if filename == "colors.yaml" else dest / filename
+                        if source_file.is_file():
+                            shutil.copyfile(source_file, generated_resources / filename)
+                    prefixes[f"{GEN}/resources/assttyys/"] = "assttyys"
+                    if previous is not None:
+                        old_workflows = Path(previous) / GEN / "workflows"
+                        if not old_workflows.is_dir():
+                            old_workflows = bundled_dir() / "workflows"
+                        if old_workflows.is_dir():
+                            for path in old_workflows.glob("*.yaml"):
+                                target = gen / "workflows" / path.name
+                                target.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copyfile(path, target)
+                                prefixes[target.relative_to(out).as_posix()] = "assttyys"
     if "oas" in fetched:
         src = fetched["oas"].path
         dest = out / UP / "oas"
         try:
-            r = oas.convert(src, dest)
+            old_catalog = _catalog_entries(previous, "oas")
+            selected_tasks, unchanged_tasks, navigation_changed = _copy_oas_previous_tasks(
+                previous, src, dest, old_catalog)
+            convert_kwargs = {}
+            if _accepts_keyword(oas.convert, "tasks"):
+                convert_kwargs["tasks"] = selected_tasks
+            if _accepts_keyword(oas.convert, "navigation"):
+                # A new workspace needs a baseline even when navigation source
+                # is absent. Otherwise the bundled file is copied as the old
+                # output and no navigation artifact is ever generated.
+                convert_kwargs["navigation"] = navigation_changed or previous is None
+            if navigation_changed and not convert_kwargs.get("navigation", True):
+                stale_navigation = dest / "navigation.yaml"
+                if stale_navigation.exists():
+                    stale_navigation.unlink()
+            r = oas.convert(src, dest, **convert_kwargs)
+            r["unchanged_tasks"] = sorted(unchanged_tasks)
+            previous_report_path = previous / UP / "oas" / "report.json" if previous else None
+            previous_report = load_yaml(previous_report_path) if previous_report_path and previous_report_path.is_file() else {}
+            for task in unchanged_tasks:
+                old_task = (previous_report or {}).get("tasks", {}).get(task)
+                if old_task and old_task.get("status") in ("incomplete", "failed"):
+                    r.setdefault("tasks", {})[task] = old_task
+            incomplete_tasks = {name: item for name, item in r.get("tasks", {}).items()
+                                if item.get("status") in ("incomplete", "failed")}
+            # Do not replace previously published task assets with a partial
+            # conversion. A prior incomplete report is also a hard stop because
+            # its retained files may already be partial legacy artifacts.
+            previous_tasks = (previous_report or {}).get("tasks", {})
+            for task, item in incomplete_tasks.items():
+                old_root = previous / UP / "oas" if previous else None
+                old_yaml = old_root / f"{task}.yaml" if old_root else None
+                old_images = old_root / "images" / task if old_root else None
+                previous_item = previous_tasks.get(task) or {}
+                previous_incomplete = (previous_item.get("status") in ("incomplete", "failed")
+                                       or previous_item.get("complete") is False)
+                if old_yaml and old_yaml.is_file() and not previous_incomplete:
+                    target_yaml = dest / old_yaml.name
+                    target_yaml.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(old_yaml, target_yaml)
+                    current_images = dest / "images" / task
+                    if current_images.exists():
+                        shutil.rmtree(current_images)
+                    if old_images and old_images.is_dir():
+                        shutil.copytree(old_images, current_images, dirs_exist_ok=True)
+                    item["publication"] = "previous"
+                else:
+                    partial_yaml = dest / f"{task}.yaml"
+                    if partial_yaml.exists():
+                        partial_yaml.unlink()
+                    current_images = dest / "images" / task
+                    if current_images.exists():
+                        shutil.rmtree(current_images)
+                    item["publication"] = "blocked"
+            (dest / "report.json").write_text(
+                json.dumps({"tasks": r.get("tasks", {}), "navigation": r.get("navigation")},
+                           ensure_ascii=False, indent=2, default=str), encoding="utf-8")
             from .convert.programs import build_catalog
-            programs = build_catalog("oas", src, dest, fetched["oas"].commit)
-            summary = {"tasks": len(r["tasks"]),
+            programs = build_catalog("oas", src, dest, fetched["oas"].commit, previous=previous)
+            from .convert.oas_native import OAS_NATIVE_REGISTRY, compile_native_candidates
+            catalog = load_yaml(dest / "programs" / "index.yaml") or {}
+            from .convert.programs import oas_navigation_fingerprint
+            navigation_entry_fingerprint = (
+                oas_navigation_fingerprint(src)
+                if (dest / "navigation.yaml").is_file() else None
+            )
+            by_task = {entry["id"].split(":", 1)[1]: entry for entry in catalog.get("entries") or []
+                       if "#" not in entry["id"]}
+            selected, unchanged, blocked = [], [], []
+            for task, entry in by_task.items():
+                if task not in OAS_NATIVE_REGISTRY:
+                    continue
+                if entry.get("conversion_status") == "incomplete":
+                    blocked.append(task)
+                    continue
+                path = previous / "workflows" / f"{entry['workflow']}.yaml" if previous else None
+                old_source = ((load_yaml(path) or {}).get("source") or {}) if path and path.is_file() else {}
+                navigation_stale = (
+                    any(Path(ref).name == "navigation.yaml" for ref in entry.get("resource_files", []))
+                    and entry.get("navigation_fingerprint") != navigation_entry_fingerprint
+                )
+                if (not navigation_stale and old_source.get("fingerprint") == entry["fingerprint"]
+                        and old_source.get("converter_version") == CONVERTER_VERSION):
+                    unchanged.append(task)
+                else:
+                    selected.append(task)
+            if previous is None and not selected:
+                selected = [task for task in by_task if task in OAS_NATIVE_REGISTRY
+                            and not (by_task[task].get("conversion_status") == "incomplete")]
+            native_files, native_report = compile_native_candidates(src, dest, tasks=selected)
+            native_report["unchanged_tasks"] = unchanged
+            native_report["blocked_tasks"] = blocked
+            from .releases import freeze_resources
+            release_cache = {}
+            release_root = previous / "resources" / "releases" if previous else None
+            if release_root is not None and release_root.is_dir():
+                for release_file in release_root.rglob("*"):
+                    if release_file.is_file():
+                        target = out / "resources" / "releases" / release_file.relative_to(release_root)
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(release_file, target)
+            for task in native_report["converted"][:]:
+                task_report = native_report["tasks"][task]
+                filename = task_report["workflow"]
+                entry = by_task[task]
+                try:
+                    raw = native_files[filename]
+                    raw = load_yaml(raw) if isinstance(raw, str) else raw
+                    if raw.get("name") != entry["workflow"] or Path(filename).name != filename:
+                        raise ValueError(f"native workflow name disagrees with catalog {task}")
+                    raw["source"] = {"origin": "oas", "entry_id": entry["id"],
+                                      "fingerprint": entry["fingerprint"], "commit": fetched["oas"].commit,
+                                      "source_objects": entry.get("source_objects", {}),
+                                      "source_files": entry.get("files", []),
+                                      "entry_files": entry.get("entry_files", []),
+                                      "resource_files": entry.get("resource_files", []),
+                                      "license": "GPL-3.0", "translated_by": "native",
+                                      "converter_version": CONVERTER_VERSION, "verification": "structural"}
+                    snapshot_files = freeze_resources(raw, out, cache=release_cache)
+                    load_workflow(raw, [out / "resources"])
+                    workflow_path = out / GEN / "workflows" / filename
+                    workflow_path.parent.mkdir(parents=True, exist_ok=True)
+                    workflow_path.write_text(dump_yaml(raw), encoding="utf-8")
+                    prefixes[workflow_path.relative_to(out).as_posix()] = "oas"
+                    for rel in snapshot_files:
+                        prefixes[rel] = "oas"
+                    for ref in raw.get("resources") or []:
+                        if not ref.startswith("releases/"):
+                            continue
+                        frozen_prefix = f"resources/{ref.rsplit('/', 1)[0]}/"
+                        for rel in _tree_files(out, frozen_prefix):
+                            prefixes[rel] = "oas"
+                except Exception as error:  # isolate a single builder's output
+                    failure = {"task": task, "error_type": type(error).__name__, "error": str(error)}
+                    native_report["converted"].remove(task)
+                    native_report["succeeded"] -= 1
+                    native_report["failed_count"] += 1
+                    native_report["failed"].append(failure)
+                    task_report.update(status="failed", **failure)
+            for task in native_report["converted"]:
+                filename = native_report["tasks"][task]["workflow"]
+                workflow_path = out / GEN / "workflows" / filename
+                generated_relative = f"{GEN}/workflows/{filename}"
+                if not workflow_path.is_file():
+                    continue
+                previous_workflow = previous / "workflows" / filename if previous else None
+                if previous_workflow and previous_workflow.is_file():
+                    # Preserve user edits with a structural three-way merge.
+                    # The generated baseline is still replaced by the fresh
+                    # compiler result for the next synchronization.
+                    base_relative = f"{GEN}/workflows/{filename}"
+                    base_bytes = previous / base_relative
+                    base = base_bytes.read_bytes() if base_bytes.is_file() else previous_workflow.read_bytes()
+                    merged, conflict = merge_workflow3(previous_workflow.read_bytes(), base,
+                                                       workflow_path.read_bytes())
+                    if conflict:
+                        native_report["failed"].append({"task": task, "error_type": "WorkflowConflict",
+                                                         "error": "local workflow edits conflict with upstream"})
+                        native_report["failed_count"] += 1
+                        native_report["succeeded"] -= 1
+                        native_report["converted"].remove(task)
+                        native_report["tasks"][task].update(status="failed", error="local workflow conflict")
+                        continue
+                    public_path = out / "workflows" / filename
+                    public_path.parent.mkdir(parents=True, exist_ok=True)
+                    public_path.write_bytes(merged)
+                else:
+                    public_path = out / "workflows" / filename
+                    public_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(workflow_path, public_path)
+                prefixes[public_path.relative_to(out).as_posix()] = "oas"
+            summary = {"tasks": len(by_task), "converted_tasks": sorted(r["tasks"]),
                        "resources": sum(t["resources"] for t in r["tasks"].values()),
-                       "navigation": r.get("navigation"), "programs": programs}
-            (dest / "report.json").write_text(json.dumps({**summary, "by_task": r["tasks"]}, ensure_ascii=False,
+                       "navigation": r.get("navigation"), "programs": programs,
+                       "unchanged_tasks": sorted(unchanged_tasks),
+                        "incomplete_tasks": incomplete_tasks,
+                       "native_registry_size": native_report.get("registered", native_report.get("total", 0)),
+                       "native": {"succeeded": native_report.get("succeeded", 0),
+                                  "failed_count": native_report.get("failed_count", 0),
+                                  "converted": native_report.get("converted", []),
+                                  "failed": native_report.get("failed", []),
+                                  "unchanged_tasks": native_report.get("unchanged_tasks", [])}}
+            # Keep the committed conversion artifact deterministic. Native
+            # run outcomes such as converted/unchanged/failed belong in the
+            # per-sync report, not in upstream resources where they create a
+            # fake diff on every poll.
+            stable_report = {"tasks": r["tasks"], "navigation": r.get("navigation")}
+            (dest / "report.json").write_text(json.dumps(stable_report, ensure_ascii=False,
                                                          indent=2, default=str), encoding="utf-8")
             _copy_license(src, dest, "oas")
             report["oas"] = summary
@@ -278,7 +705,9 @@ def convert_sources(fetched: dict[str, Fetched], out: Path) -> tuple[dict, list[
 def _tree_files(root: Path, prefix: str) -> dict[str, bytes]:
     base = root / prefix
     out = {}
-    if base.is_dir():
+    if base.is_file():
+        out[base.relative_to(root).as_posix()] = base.read_bytes()
+    elif base.is_dir():
         for p in sorted(base.rglob("*")):
             if p.is_file():
                 out[p.relative_to(root).as_posix()] = p.read_bytes()
@@ -303,6 +732,33 @@ def merge3(ours: bytes | None, base: bytes | None, theirs: bytes | None) -> tupl
         if r.returncode == 0:
             return r.stdout, False
     return ours, True
+
+
+def merge_workflow3(ours: bytes | None, base: bytes | None, theirs: bytes | None) -> tuple[bytes | None, bool]:
+    """Merge workflow YAML structurally so harmless formatting does not conflict."""
+    if ours == base:
+        return theirs, False
+    if theirs == base or ours == theirs:
+        return ours, False
+    if ours is None or base is None or theirs is None:
+        return ours, True
+    try:
+        ours_doc, base_doc, theirs_doc = map(lambda value: load_yaml(value.decode("utf-8")),
+                                             (ours, base, theirs))
+    except (UnicodeError, ValueError):
+        return merge3(ours, base, theirs)
+    if not all(isinstance(doc, dict) for doc in (ours_doc, base_doc, theirs_doc)):
+        return merge3(ours, base, theirs)
+    merged = {}
+    for key in dict.fromkeys((*base_doc, *ours_doc, *theirs_doc)):
+        before, local, upstream = base_doc.get(key), ours_doc.get(key), theirs_doc.get(key)
+        if local == before:
+            merged[key] = upstream
+        elif upstream == before or local == upstream:
+            merged[key] = local
+        else:
+            return ours, True
+    return dump_yaml(merged).encode("utf-8"), False
 
 
 # ------------------------------------------------------------------ diffs
@@ -401,6 +857,20 @@ def _resource_names_used(raw: dict) -> set[str]:
     return names - set(raw.get("inline_resources") or {})
 
 
+def _expanded_resource_names(raw: dict, workflow_dir: Path | None = None) -> set[str]:
+    """Collect resources from a workflow and any states it includes.
+
+    Freezing only the top-level YAML misses resources referenced by
+    ``include_states`` and ``common_popups``. That produces valid-looking,
+    immutable resource files with empty catalogs, then fails when the expanded
+    workflow is loaded.
+    """
+    from .workflow.schema import bundled_dir
+
+    base = Path(workflow_dir) if workflow_dir is not None else bundled_dir() / "workflows"
+    return _resource_names_used(expand_workflow(raw, base))
+
+
 def _repair_context(name, raw, validation, resource_changes, current_resources, limit=30000):
     """Keep the repair prompt valid JSON and include only complete YAML states."""
     context = {"workflow": name, "validation": validation, "resource_diff": resource_changes,
@@ -483,7 +953,11 @@ class SyncManager:
         if not translate or not options.get("all_scripts", True) or options.get("schemes"):
             return []
         self.programs.llm = self.llm
-        results = self.programs.compile(limit=options.get("max_per_sync"), root=root, base=base)
+        # The sync pipeline uses the configured release policy. Direct
+        # ``programs compile`` calls keep their historical manual proposal
+        # behavior unless they opt in explicitly.
+        results = self.programs.compile(limit=options.get("max_per_sync"), root=root, base=base,
+                                        auto_publish=None)
         report["program_translations"] = results
         ids = [row["change_id"] for row in results if row.get("change_id")]
         report.setdefault("change_ids", []).extend(ids)
@@ -513,7 +987,11 @@ class SyncManager:
                     break
 
     def last_processed(self) -> dict | None:
-        rows = self.store.query("SELECT * FROM syncs WHERE upstream IS NOT NULL AND status NOT IN ('failed') "
+        # Exclude interrupted runs. On the next process start, the persisted
+        # 'running' row must never make an incomplete fetch or conversion look
+        # like a successfully processed upstream revision.
+        rows = self.store.query("SELECT * FROM syncs WHERE upstream IS NOT NULL "
+                                "AND status NOT IN ('failed','running') "
                                 "ORDER BY id DESC LIMIT 1")
         if not rows:
             return None
@@ -525,9 +1003,45 @@ class SyncManager:
         sch = self.ucfg.get("schedule") or {}
         if not sch.get("enabled"):
             return False
-        rows = self.store.query("SELECT started FROM syncs WHERE trigger='schedule' ORDER BY id DESC LIMIT 1")
-        last = rows[0]["started"] if rows else 0
-        return (now or time.time()) - last >= float(sch.get("interval_hours", 24)) * 3600
+        rows = self.store.query(
+            "SELECT started, ended, status, report_path FROM syncs "
+            "WHERE trigger='schedule' ORDER BY id DESC LIMIT 20")
+        if not rows:
+            return True
+        latest = rows[0]
+        if latest["status"] == "running":
+            # A process may have exited after inserting the run row. Check the
+            # OS-backed lock to distinguish a crashed run from a live sync in
+            # another host process. Never wait on it from the scheduler.
+            try:
+                with FileMutex(self.home / "locks" / "upstream-sync.lock") as probe:
+                    if probe.nested:
+                        return False
+            except DeviceBusy:
+                return False
+            return True
+        last = float(latest["ended"] or latest["started"] or 0)
+        delay = float(sch.get("interval_hours", 24)) * 3600
+        failures = 0
+        for row in rows:
+            partial = False
+            if row.get("report_path"):
+                try:
+                    scheduled_report = json.loads(Path(row["report_path"]).read_text(encoding="utf-8"))
+                    partial = bool(scheduled_report.get("fetch_failures"))
+                except (OSError, ValueError, TypeError):
+                    partial = False
+            if row["status"] == "failed" or partial:
+                failures += 1
+            else:
+                break
+        if failures:
+            # Retry conversion/network failures with bounded exponential backoff.
+            # This includes partial upstream outages where one source succeeded
+            # and another failed, so the successful source need not be rolled back.
+            delay = min(300 * (2 ** (failures - 1)), 6 * 3600)
+        current = time.time() if now is None else now
+        return current - last >= delay
 
     # .............................................................. main entry
     def sync(self, force: bool = False, only: list[str] | None = None, local: Path | None = None,
@@ -549,6 +1063,27 @@ class SyncManager:
         self.store.execute(f"UPDATE syncs SET {keys} WHERE id=?", (*vals, sid))
 
     def _finish(self, sid: int, status: str, message: str, report: dict, **cols) -> SyncResult:
+        # One sync can publish the resource bundle and several translations.
+        # Only commits owned by this sync belong in its rollback transaction.
+        base_commit = report.get("base_commit")
+        if base_commit and self.ws.head() != base_commit:
+            owned = set()
+            for cid in report.get("change_ids") or cols.get("change_ids") or []:
+                rows = self.store.query("SELECT merged_commit FROM changes WHERE id=? AND status='merged'", (cid,))
+                if rows and rows[0]["merged_commit"]:
+                    owned.add(rows[0]["merged_commit"])
+            if cols.get("merged_commit"):
+                owned.add(cols["merged_commit"])
+            commits = [commit for commit in self.ws.git("rev-list", "--first-parent",
+                                                        f"{base_commit}..main").splitlines() if commit in owned]
+            report["published_commits"] = commits
+            if commits:
+                cols["merged_commit"] = commits[0]
+            if status == "unchanged" and report.get("program_translations") and commits:
+                status = "merged"
+                message = "上游已检查，已发布本次完成的脚本转换"
+        if report.get("change_ids") and "change_ids" not in cols:
+            cols["change_ids"] = report["change_ids"]
         report.update(status=status, message=message, finished=time.strftime("%Y-%m-%d %H:%M:%S"))
         path = self._write_report(sid, report)
         self._record(sid, status=status, ended=time.time(), summary=message, report_path=str(path), **cols)
@@ -583,6 +1118,7 @@ class SyncManager:
 
     def _sync_inner(self, sid, report, force, only, local, instance, translate, fetch) -> SyncResult:
         self.ws.require_clean()
+        report["base_commit"] = self.ws.head()
         sources = self._sources(only)
         if not sources and not local:
             return self._finish(sid, "failed", "没有启用的上游源（config.yaml 里 upstream.sources）", report)
@@ -598,10 +1134,10 @@ class SyncManager:
                     msg = f"上游没有新提交，这个版本你回滚过（同步 #{prev['id']}），跳过；要重新套用请加 --force"
                     return self._finish(sid, "skipped", msg, report, upstream=up)
                 if prev["status"] in ("waiting_user", "broken", "repair_waiting"):
-                    self._programs(report, translate)
+                    self._programs(report, translate, self.ws.path, "main")
                     msg = f"上游没有新提交；同步 #{prev['id']} 还在等你处理（{prev['status']}）"
                     return self._finish(sid, "unchanged", msg, report, upstream=up)
-                self._programs(report, translate)
+                self._programs(report, translate, self.ws.path, "main")
                 return self._finish(sid, "unchanged", "上游没有新提交；继续处理尚未完成的脚本转换队列", report, upstream=up)
         # ---- 2. fetch
         fetched: dict[str, Fetched] = {}
@@ -624,6 +1160,8 @@ class SyncManager:
                     fetched[name] = fetch_source(name, spec, self.cache, float(self.ucfg.get("fetch_timeout_s", 900)))
                 except SyncError as e:
                     report["errors"].append(str(e))
+                    report.setdefault("fetch_failures", []).append(
+                        {"source": name, "message": str(e)})
         if not fetched:
             return self._finish(sid, "failed", "；".join(report["errors"]) or "没有拉到任何上游代码", report)
         upstream = {"converter_version": CONVERTER_VERSION}
@@ -649,12 +1187,15 @@ class SyncManager:
 
     def _convert_and_apply(self, sid, report, fetched, upstream, tmp_root, instance, translate) -> SyncResult:
         out = tmp_root / "snapshot"
-        prefixes, errors, conv_report = convert_sources(fetched, out)
+        prefixes, errors, conv_report = convert_sources(fetched, out, previous=self.ws.path)
         report["conversion"] = {k: v for k, v in conv_report.items() if not k.endswith("traceback")}
         report["conversion_tracebacks"] = {k: v for k, v in conv_report.items() if k.endswith("traceback")}
         report["errors"] += errors
         if errors:
             report["notes"].append("转换器出错的部分保留了上一版转换结果。转换器本身要改代码才能修，不会自动修。")
+        native = (conv_report.get("oas") or {}).get("native") or {}
+        if native.get("failed"):
+            report["notes"].append("部分 OAS 转换器未适配当前源码，保留对应旧工作流与资源，新指纹进入转换队列。")
         ass = conv_report.get("assttyys") or {}
         if ass.get("needs_translation"):
             report["needs_translation"] = ass["needs_translation"]
@@ -676,21 +1217,170 @@ class SyncManager:
                     changes[rel] = None
         for rel, data in new_files.items():
             changes[rel] = data
+        generated_workflow_names = {
+            Path(rel).stem for prefix in prefixes if prefix.startswith(f"{GEN}/")
+            for rel in new_files if rel.startswith(prefix) and rel.startswith(f"{GEN}/workflows/")
+        }
+        upstream_resource_prefixes = [p for p in prefixes if p.startswith(f"{UP}/")]
+        upstream_changed_resource_refs = set()
+        for prefix in upstream_resource_prefixes:
+            for rel in new_files:
+                if not rel.startswith(prefix):
+                    continue
+                relative = rel[len(prefix):]
+                if relative.lower().endswith(".yaml"):
+                    upstream_changed_resource_refs.add(f"{prefix[len(UP) + 1:]}{relative}")
+        if upstream_changed_resource_refs:
+            report["upstream_changed_resource_refs"] = sorted(upstream_changed_resource_refs)
         # merged copies of the generated workflows/resources
         conflicts = []
-        if f"{GEN}/" in prefixes:
-            gen_rels = set(k[len(GEN) + 1:] for k in new_files if k.startswith(f"{GEN}/"))
-            gen_rels |= set(k[len(GEN) + 1:] for k in self.ws.list_files(GEN))
+        from .releases import freeze_resources
+        resource_freeze_cache = {}
+        generated_prefixes = [p for p in prefixes if p.startswith(f"{GEN}/")]
+        if generated_prefixes:
+            generated_files = {k for k in new_files if k.startswith(f"{GEN}/")}
+            for prefix in generated_prefixes:
+                generated_files.update(self.ws.list_files(prefix.rstrip("/")))
+            gen_rels = {k[len(GEN) + 1:] for k in generated_files}
+            # Generated templates can include shared states. Include those
+            # dependencies when freezing the newly converted resource bundle.
+            converted_workflows = set()
+            generated_workflows = set()
             for rel in sorted(gen_rels):
+                ours = self.ws.read_bytes(rel)
                 base = self.ws.read_bytes(f"{GEN}/{rel}")
+                # The generated copy is itself the tracked baseline when an
+                # older workspace predates resources/upstream/generated.
+                # This is important for local workflows shipped in the app
+                # bundle, whose original candidate had no generated copy.
                 if base is None and (bundled_dir() / rel).is_file():
                     base = (bundled_dir() / rel).read_bytes()
-                ours = self.ws.read_bytes(rel)
+                if base is None:
+                    base = ours
                 theirs = new_files.get(f"{GEN}/{rel}")
-                merged, conflict = merge3(ours, base, theirs)
+                if rel.startswith("workflows/") and theirs is not None:
+                    converted_workflows.add(rel)
+                    # A bundled workflow is a converter template, even when
+                    # the package's workflow itself contains local defaults.
+                    # First establish the generated baseline from the new
+                    # candidate and preserve the currently shipped workflow.
+                    if self.ws.read_bytes(f"{GEN}/{rel}") is None:
+                        if ours is None or ours == base:
+                            changes[rel] = theirs
+                            generated_workflows.add(rel)
+                        # Seed the merge baseline even when this installation
+                        # already has a local edit. Future upstream changes can
+                        # then merge against the actual converted version.
+                        changes[f"{GEN}/{rel}"] = theirs
+                        continue
+                    # Merge upstream changes with committed local adjustments.
+                    if ours is None or ours == base:
+                        changes[rel] = theirs
+                        generated_workflows.add(rel)
+                        continue
+                merged, conflict = (merge_workflow3(ours, base, theirs) if rel.startswith("workflows/")
+                                    else merge3(ours, base, theirs))
                 if conflict:
                     conflicts.append(rel)
+                elif rel.startswith("workflows/") and theirs is not None:
+                    generated_workflows.add(rel)
                 changes[rel] = merged
+            if generated_workflows:
+                report["generated_workflows"] = sorted(generated_workflows)
+            report["converted_workflows"] = sorted(converted_workflows)
+        # Freeze the resource set for newly generated workflows against the
+        # candidate resource tree. Keep the preceding immutable set for all
+        # other workflows that still point at a resource being replaced.
+        changed_resource_refs = {name[len("resources/"):] for name, content in changes.items()
+                                 if name.startswith("resources/") and content is not None}
+        changed_resource_refs.update(upstream_changed_resource_refs)
+        for rel in [name for name in changes if name.startswith("workflows/") and changes[name] is not None]:
+            raw = load_yaml(changes[rel]) or {}
+            raw_source = raw.get("source") or {}
+            if (rel in report.get("generated_workflows", [])
+                    and not raw_source.get("entry_id") and raw.get("format") == 1):
+                raw["source"] = raw.get("source") or {}
+                raw["source"].update(origin="assttyys", license="MIT",
+                    translated_by="assttyys-template", verification="structural",
+                    converter_version=CONVERTER_VERSION, generated_template=True)
+                changes[rel] = dump_yaml(raw).encode("utf-8")
+                if rel in report.get("generated_workflows", []):
+                    changes[f"{GEN}/{rel}"] = changes[rel]
+            refs = raw.get("resources") or []
+            generated_baseline_rel = f"{GEN}/{rel}"
+            generated_baseline_raw = load_yaml(changes.get(generated_baseline_rel)) if changes.get(generated_baseline_rel) else None
+            generated_refs = (generated_baseline_raw or {}).get("resources") or []
+            if rel in report.get("generated_workflows", []) and generated_refs:
+                # A freshly converted candidate uses mutable upstream resource
+                # paths. Freeze it from the candidate's converted resources.
+                raw = generated_baseline_raw
+                raw_source = raw.get("source") or {}
+                if not raw_source.get("entry_id") and raw.get("format") == 1:
+                    raw.setdefault("source", {}).update(origin="assttyys", license="MIT",
+                        translated_by="assttyys-template", verification="structural",
+                        converter_version=CONVERTER_VERSION, generated_template=True)
+                for ref in raw.get("resources") or []:
+                    parts = Path(ref).parts
+                    if len(parts) < 3 or parts[0] != "releases":
+                        continue
+                    source_bundle = self.ws.path / "resources" / "releases" / parts[1]
+                    target_bundle = out / "resources" / "releases" / parts[1]
+                    if source_bundle.is_dir() and not target_bundle.exists():
+                        shutil.copytree(source_bundle, target_bundle)
+                used_names = _expanded_resource_names(raw, bundled_dir() / "workflows")
+                snapshot_files = freeze_resources(raw, out, source_root=out, cache=resource_freeze_cache,
+                                                   resource_names=used_names)
+                changes.update(snapshot_files)
+                changes[rel] = dump_yaml(raw).encode("utf-8")
+                changes[generated_baseline_rel] = changes[rel]
+                continue
+            if not changed_resource_refs.intersection(refs):
+                continue
+            snapshot_files = freeze_resources(raw, out, source_root=out, cache=resource_freeze_cache,
+                                               resource_names=_expanded_resource_names(
+                                                   raw, (self.ws.path / rel).parent))
+            changes.update(snapshot_files)
+            changes[rel] = dump_yaml(raw).encode("utf-8")
+            try:
+                load_workflow(raw, [out / "resources"])
+            except WorkflowError as error:
+                report.setdefault("resource_freeze_errors", {})[Path(rel).stem] = str(error)
+            if rel in (report.get("converted_workflows") or []):
+                # The generated baseline must track the same immutable resource
+                # references as the published copy. Otherwise every later sync
+                # compares frozen output with a mutable upstream resource path
+                # and reports a false local conflict.
+                baseline_rel = f"{GEN}/{rel}"
+                changes[baseline_rel] = changes[rel]
+        affected_by_resources = []
+        for path in (self.ws.path / "workflows").glob("*.yaml"):
+            rel = f"workflows/{path.name}"
+            if rel in changes:
+                continue
+            raw = load_yaml(path) or {}
+            refs = raw.get("resources") or []
+            if not changed_resource_refs.intersection(refs):
+                continue
+            source = raw.get("source") or {}
+            used_resource_names = _resource_names_used(raw)
+            if (upstream_changed_resource_refs.intersection(refs) and used_resource_names
+                    and (self._upstream_owned(raw) or source.get("generated_template") is True)):
+                affected_by_resources.append(path.stem)
+            try:
+                frozen = freeze_resources(raw, out, source_root=self.ws.path, cache=resource_freeze_cache,
+                                          resource_names=_expanded_resource_names(raw, path.parent))
+            except WorkflowError as error:
+                report.setdefault("resource_freeze_errors", {})[path.stem] = str(error)
+                continue
+            changes.update(frozen)
+            changes[rel] = dump_yaml(raw).encode("utf-8")
+            source = raw.get("source") or {}
+            generated_source = (self._upstream_owned(raw) or source.get("generated_template") is True)
+            if generated_source:
+                baseline_rel = f"{GEN}/{rel}"
+                if baseline_rel in new_files or self.ws.read_bytes(baseline_rel) is not None:
+                    changes[baseline_rel] = changes[rel]
+        report["resource_affected_workflows"] = affected_by_resources
         # manifest + notice
         manifest = {"converter_version": CONVERTER_VERSION,
                     "sources": {n: {k: v for k, v in upstream[n].items() if k != "kept"}
@@ -702,9 +1392,27 @@ class SyncManager:
             old[rel] = before
             if before == changes[rel]:
                 del changes[rel]
+        if not changes and affected_by_resources:
+            for path in (self.ws.path / "workflows").glob("*.yaml"):
+                if path.stem not in affected_by_resources:
+                    continue
+                raw = load_yaml(path) or {}
+                release_files = freeze_resources(raw, out, source_root=self.ws.path,
+                                                   cache=resource_freeze_cache)
+                changes[f"workflows/{path.name}"] = dump_yaml(raw).encode("utf-8")
+                changes.update(release_files)
+                for rel, data in release_files.items():
+                    old[rel] = self.ws.read_bytes(rel)
+                old[f"workflows/{path.name}"] = self.ws.read_bytes(f"workflows/{path.name}")
+            for rel in list(changes):
+                if old.get(rel) == changes[rel]:
+                    del changes[rel]
         report["conflicts"] = conflicts
         if conflicts:
             report["notes"].append("你本地改过、上游也改了的文件保留了你的版本（冲突）：" + "、".join(conflicts))
+        # Repository maintenance metadata and generated baselines can change
+        # without an end-user workflow change. Upstream-owned releases still
+        # use structural validation and publish automatically.
         meaningful = [r for r in changes if r not in (MANIFEST, NOTICE)]
         if not meaningful:
             # A prior max_per_sync / model budget may have left work in the queue.
@@ -728,7 +1436,42 @@ class SyncManager:
             cand = self.ws.checkout_tmp(branch, tmp_root / "candidate")
         report["branch"] = branch
         self._record(sid, branch=branch, commit_id=commit)
-        affected, broken, results = self._check_workflows(cand, branch, instance, set(changes))
+        generated_names = {Path(rel).stem for rel in report.get("generated_workflows", [])}
+        affected, broken, results, upstream_candidates = self._check_workflows(
+            cand, branch, instance, set(changes), generated_names)
+        report["upstream_candidates"] = upstream_candidates
+        report["validation"] = results
+        for rel in report.get("generated_workflows", []):
+            name = Path(rel).stem
+            if name in broken or rel not in changes:
+                continue
+            try:
+                candidate_wf = load_workflow(cand / rel, [cand / "resources"])
+                generated_owned = self._generated_release(candidate_wf.raw)
+                source = candidate_wf.raw.get("source") or {}
+                if not generated_owned and (not self._upstream_owned(candidate_wf.raw)
+                        or not self._catalog_owns(cand, source)):
+                    continue
+                current_path = self.ws.path / rel
+                current_wf = self.sup.load(name) if current_path.is_file() else None
+                if current_wf is not None and not sensitive_preserved(current_wf, candidate_wf):
+                    raise WorkflowError("upstream change removed a protected operation")
+            except (WorkflowError, OSError) as error:
+                broken.append(name)
+                results[name] = {"failed_step": "schema_or_security", "error": str(error), "steps": []}
+                report["validation"][name] = results[name]
+                continue
+            if name not in affected:
+                affected.append(name)
+            if name not in report["upstream_candidates"]:
+                report["upstream_candidates"].append(name)
+            results[name] = {"branch": branch, "workflow": name, "kind": "workflow",
+                             "steps": ["schema passed", "sensitive guard passed"],
+                             "verification": "structural"}
+            report["validation"][name] = results[name]
+        if report.get("generated_workflows"):
+            affected = sorted(set(affected))
+            broken = sorted(set(broken))
         report["affected"] = affected
         report["validation"] = results
         wf_changed = any(r.startswith("workflows/") for r in changes)
@@ -743,7 +1486,15 @@ class SyncManager:
              json.dumps(results, ensure_ascii=False, default=str))).lastrowid
         change_ids.append(cid)
         self._record(sid, kind=kind, change_ids=change_ids)
-        status, message = self._decide(sid, cid, kind, branch, broken, conflicts, report)
+        if report.get("generated_workflows") and not wf_changed:
+            report["upstream_candidates"] = sorted(set(report.get("upstream_candidates", [])))
+            if self._auto_publish_enabled() and not broken and not conflicts:
+                merged = self.sup.merge_change(cid)
+                status, message = "merged", f"上游数据与生成基线已同步（提交 {merged[:8]}）"
+            else:
+                status, message = self._decide(sid, cid, kind, branch, broken, conflicts, report)
+        else:
+            status, message = self._decide(sid, cid, kind, branch, broken, conflicts, report)
         # ---- 6. broken workflows -> repair pipeline
         if broken:
             rstatus, rmsg, rcid = self._repair(sid, branch, cand, broken, results, diff, instance, kind)
@@ -765,12 +1516,18 @@ class SyncManager:
                 report.setdefault("translations", []).append(t)
                 if t.get("change_id"):
                     change_ids.append(t["change_id"])
-        change_ids.extend(self._programs(report, translate, cand, "main" if status == "merged" else branch))
+        if status in ("merged", "unchanged"):
+            change_ids.extend(self._programs(report, translate, self.ws.path, "main"))
+        elif status == "broken":
+            report["notes"].append("原生工作流结构检查失败，保留旧版本；通用转换队列不基于未发布候选继续运行。")
         report["change_ids"] = change_ids
         merged = None
         if status == "merged":
-            row = self.store.query("SELECT merged_commit FROM changes WHERE id=?", (change_ids[-1] if broken else cid,))
-            merged = row[0]["merged_commit"] if row else None
+            for change_id in reversed(change_ids):
+                row = self.store.query("SELECT merged_commit FROM changes WHERE id=? AND status='merged'", (change_id,))
+                if row and row[0]["merged_commit"]:
+                    merged = row[0]["merged_commit"]
+                    break
         return self._finish(sid, status, message, report, change_ids=change_ids, merged_commit=merged)
 
     # .............................................................. steps
@@ -811,10 +1568,12 @@ class SyncManager:
             s += f"；冲突保留本地 {'、'.join(conflicts)}"
         return s
 
-    def _check_workflows(self, cand: Path, branch: str, instance: str | None, changed: set):
+    def _check_workflows(self, cand: Path, branch: str, instance: str | None, changed: set,
+                         generated_names: set[str] | None = None):
         main_root = self.ws.path
+        generated_names = generated_names or set()
         names = sorted(_workflow_names(cand) | _workflow_names(main_root))
-        affected, broken, results = [], [], {}
+        affected, broken, results, upstream_candidates = [], [], {}, []
         for name in names:
             if not (cand / "workflows" / f"{name}.yaml").exists():
                 continue   # removed workflows are listed in the diff
@@ -837,17 +1596,110 @@ class SyncManager:
             except (WorkflowError, OSError):
                 wf_before = None
             vkind = "workflow" if f"workflows/{name}.yaml" in changed else "recognition"
-            ok, rep = self.sup._validate_in(wf_before, name, cand, branch, instance, vkind)
+            candidate_raw = load_yaml(cand / "workflows" / f"{name}.yaml") or {}
+            source = candidate_raw.get("source") or {}
+            generated_template = (source.get("generated_template") is True
+                                  and self._generated_release(candidate_raw))
+            catalog_owned = self._catalog_owns(cand, source) if source.get("entry_id") else False
+            upstream_owned = self._upstream_owned(candidate_raw) and (generated_template or catalog_owned)
+            generated = name in generated_names and self._generated_release(candidate_raw)
+            resource_only = False
+            if upstream_owned and wf_before is not None:
+                before_raw = json.loads(json.dumps(wf_before.raw, default=str))
+                after_raw = json.loads(json.dumps(candidate_raw, default=str))
+                before_source, after_source = before_raw.get("source") or {}, after_raw.get("source") or {}
+                before_raw.pop("resources", None)
+                after_raw.pop("resources", None)
+                resource_only = (before_source == after_source and before_raw == after_raw
+                                 and (catalog_owned or before_source.get("generated_template") is True))
+            eligible = generated or resource_only
+            if self._auto_publish_enabled() and eligible:
+                ok, rep = self._validate_upstream_structure(wf_before, name, cand, branch, vkind)
+            else:
+                ok, rep = self.sup._validate_in(wf_before, name, cand, branch, instance, vkind)
             results[name] = rep
             if not ok:
                 broken.append(name)
-        return affected, broken, results
+            elif self._auto_publish_enabled() and eligible:
+                rep["verification"] = "structural"
+                rep.pop("coverage", None)
+                results[name] = rep
+                upstream_candidates.append(name)
+        return affected, broken, results, upstream_candidates
+
+    def _auto_publish_enabled(self) -> bool:
+        """Whether upstream conversion results may publish after structural validation."""
+        return bool(self.ucfg.get("auto_publish", True))
+
+    @staticmethod
+    def _upstream_owned(raw: dict | None) -> bool:
+        source = (raw or {}).get("source") or {}
+        template = (isinstance(source, dict) and source.get("generated_template") is True
+                    and source.get("verification") == "structural"
+                    and bool(source.get("converter_version")))
+        return (template or (isinstance(source, dict) and source.get("origin") in SOURCE_INFO
+                and isinstance(source.get("entry_id"), str)
+                and source["entry_id"].startswith(source["origin"] + ":")
+                and bool(source.get("fingerprint"))))
+
+    @staticmethod
+    def _catalog_owns(root: Path, source: dict) -> bool:
+        catalog = root / "resources" / "upstream" / source["origin"] / "programs" / "index.yaml"
+        if not catalog.is_file():
+            return False
+        entries = (load_yaml(catalog) or {}).get("entries", [])
+        return any(row.get("id") == source.get("entry_id")
+                   and row.get("fingerprint") == source.get("fingerprint")
+                   for row in entries)
+
+    @staticmethod
+    def _generated_release(raw: dict | None) -> bool:
+        source = (raw or {}).get("source") or {}
+        return (isinstance(source, dict) and source.get("origin") in SOURCE_INFO
+                and source.get("converter_version") == CONVERTER_VERSION
+                and source.get("verification") == "structural")
+
+    def _validate_upstream_structure(self, wf_before, name: str, root: Path, branch: str,
+                                     kind: str) -> tuple[bool, dict]:
+        """Validate an upstream candidate without replaying or touching a simulator."""
+        report: dict = {"branch": branch, "workflow": name, "steps": [], "kind": kind}
+        try:
+            wf = load_workflow(root / "workflows" / f"{name}.yaml", [root / "resources"])
+        except (WorkflowError, OSError) as e:
+            report.update(failed_step="schema", error=str(e))
+            return False, report
+        if wf_before is not None and not sensitive_preserved(wf_before, wf):
+            report.update(failed_step="sensitive_guard", error="upstream change removed a protected operation")
+            return False, report
+        report["steps"].append("schema passed")
+        report["verification"] = "structural"
+        return True, report
+
+    def _validate_upstream_branch(self, wf_before, name: str, branch: str,
+                                  kind: str) -> tuple[bool, dict]:
+        """Run the sync-only structural check against a proposed branch."""
+        root = Path(tempfile.mkdtemp(prefix="oaf-sync-validate-"))
+        try:
+            with self.sup.git_lock:
+                candidate = self.ws.checkout_tmp(branch, root / "workspace")
+            return self._validate_upstream_structure(wf_before, name, candidate, branch, kind)
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
     def _decide(self, sid, cid, kind, branch, broken, conflicts, report) -> tuple[str, str]:
         if broken:
             self.store.execute("UPDATE changes SET status='rejected' WHERE id=?", (cid,))
             return "broken", (f"上游改动让 {'、'.join(broken)} 通不过验证，main 没有动（还在用旧版本），"
                               f"候选分支 {branch}")
+        upstream = set(report.get("upstream_candidates") or [])
+        changed_workflows = {Path(rel).stem for rel in (report.get("diff", {}).get("files", {}).get("added", []) +
+                            report.get("diff", {}).get("files", {}).get("modified", []))
+                             if rel.startswith("workflows/")}
+        fully_upstream_owned = bool(upstream) and changed_workflows <= upstream
+        if (self._auto_publish_enabled() and kind in ("workflow", "recognition")
+                and fully_upstream_owned and not conflicts):
+            merged = self.sup.merge_change(cid)
+            return "merged", f"结构与安全检查通过，已自动发布（{kind}，提交 {merged[:8]}）"
         auto = (self.cfg.get("supervisor") or {}).get("auto_merge") or {}
         auto_ok = {"data": bool(self.ucfg.get("auto_merge_data", True)),
                    "recognition": bool(auto.get("images", False)),
@@ -1029,13 +1881,25 @@ class SyncManager:
         cid = self.store.execute(
             "INSERT INTO changes(created, workflow, kind, branch, commit_id, status, note) VALUES (?,?,?,?,?,?,?)",
             (time.time(), name, "workflow", branch, commit, "proposed", note)).lastrowid
-        ok, rep = self.sup.validate_branch(None, branch, instance, "workflow", name=name)
+        if self._auto_publish_enabled() and self._upstream_owned(wf) and self._upstream_owned(
+                (load_yaml(cand / "workflows" / f"{name}.yaml") or {})):
+            try:
+                wf_before = self.sup.load(name)
+            except (WorkflowError, OSError):
+                wf_before = None
+            ok, rep = self._validate_upstream_branch(wf_before, name, branch, "workflow")
+        else:
+            ok, rep = self.sup.validate_branch(None, branch, instance, "workflow", name=name)
         self.store.execute("UPDATE changes SET validation=? WHERE id=?", (json.dumps(rep, ensure_ascii=False), cid))
         if not ok:
             self.store.execute("UPDATE changes SET status='rejected' WHERE id=?", (cid,))
             return {**item, "status": "rejected", "change_id": cid,
                     "message": f"没通过验证（{rep.get('failed_step')}）：{rep.get('error', '')}"}
-        # new workflows always wait for the user (and ask again before their first real run)
+        if self._auto_publish_enabled() and self._upstream_owned(wf):
+            merged = self.sup.merge_change(cid)
+            return {**item, "status": "merged", "change_id": cid,
+                    "message": f"��ͨ����ʽ���ͨ�����Զ����� {merged[:8]}"}
+        # New workflows keep the existing approval policy when auto_publish is disabled.
         self.store.execute("UPDATE changes SET status='waiting_user' WHERE id=?", (cid,))
         return {**item, "status": "waiting_user", "change_id": cid,
                 "message": f"已通过格式检查，等你批准：oaf approve {cid}" + (
@@ -1054,12 +1918,20 @@ class SyncManager:
         s = rows[0]
         if s["status"] != "merged" or not s["merged_commit"]:
             raise SyncError(f"同步 #{s['id']} 的状态是 {s['status']}，只有已合并的同步能回滚")
+        commits = []
+        if s.get("report_path"):
+            report_path = Path(s["report_path"]).with_suffix(".json")
+            if report_path.is_file():
+                commits = json.loads(report_path.read_text(encoding="utf-8")).get("published_commits") or []
+        if not commits:
+            commits = [s["merged_commit"]]
         with self.sup.git_lock:
-            commit = self.ws.revert(s["merged_commit"], f"[sync] 回滚上游同步 #{s['id']}，回到上一版转换结果")
+            commit = self.ws.revert_many(commits, f"[sync] 回滚上游同步 #{s['id']}，回到上一版转换结果")
         self.store.execute("UPDATE syncs SET status='rolled_back' WHERE id=?", (s["id"],))
         for cid in json.loads(s["change_ids"] or "[]"):
             self.store.execute("UPDATE changes SET status='rolled_back' WHERE id=? AND status='merged'", (cid,))
         self.store.event("warn", "sync", f"已回滚上游同步 #{s['id']}（提交 {commit[:8]}）")
+        self.programs.index(self.ws.path, "main")
         return commit
 
     # .............................................................. report
@@ -1132,7 +2004,9 @@ def render_report(r: dict) -> str:
             if rep.get("failed_step"):
                 L.append(f"- {name}：没通过（{rep['failed_step']}）{rep.get('error', '')}")
             else:
-                suffix = "（未验证：缺少回放样本）" if rep.get("verification") == "unverified" else ""
+                suffix = {"unverified": "（未验证：缺少回放样本）",
+                          "structural": "（仅完成离线结构与安全检查，未做业务回放）"}.get(
+                              rep.get("verification"), "")
                 L.append(f"- {name}：" + "，".join(rep.get("steps", [])) + suffix)
     if r.get("repair"):
         L += ["", "## 修复", "", f"- {r['repair']['status']}：{r['repair']['message']}"]

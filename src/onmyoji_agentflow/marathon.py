@@ -106,7 +106,12 @@ def load_plan(path: str | dict | None) -> dict:
             identifier = it["program"]
             if not isinstance(identifier, str) or identifier.split(":", 1)[0] not in ("oas", "assttyys") or ":" not in identifier:
                 raise ValueError("program 要使用上游目录中的完整标识，如 oas:Duel")
-            name = identifier.split(":", 1)[0] + "_" + hashlib.sha256(identifier.encode()).hexdigest()[:12]
+            source, task = identifier.split(":", 1)
+            native = None
+            if source == "oas" and "#" not in task:
+                from .convert.oas_native import OAS_NATIVE_WORKFLOWS
+                native = OAS_NATIVE_WORKFLOWS.get(task)
+            name = native or source + "_" + hashlib.sha256(identifier.encode()).hexdigest()[:12]
             if it.get("workflow") and it["workflow"] != name:
                 raise ValueError("同一计划项的 program 与 workflow 不一致")
             it["workflow"] = name
@@ -156,6 +161,7 @@ class Marathon:
         self.samples = 0
         self.unknown_contexts: dict[str, int] = {}
         self.stop_reason = ""
+        self.warnings: list[str] = []
         self.job_id = None
         self.lease = None
         self._current = ""
@@ -271,15 +277,15 @@ class Marathon:
             if not opened:
                 return None, f"不在开放窗口；下次：{next_at}" if next_at else "活动窗口已结束"
         if item.get("program"):
-            if self.app.store.query("SELECT id FROM changes WHERE workflow='upstream-sync' AND status IN ('proposed','waiting_user') LIMIT 1"):
-                return None, "上游识别/源码更新仍待审批，暂停使用旧转换"
             try:
                 from .programs import assert_current
                 workflow = self.app.supervisor.load(item["workflow"])
-                assert_current(workflow, self.app.ws.path)
+                # Source updates do not retire the previous published release.
+                # Loading still checks the workflow and its referenced resources.
+                assert_current(workflow, self.app.ws.path, allow_stale=True)
                 workflow.validate_params(params)
             except (OSError, ValueError, WorkflowError) as error:
-                return None, f"上游脚本尚未通过完整转换与审批：{error}"
+                return None, f"上游脚本没有可用的已发布版本：{error}"
         if item.get("profile"):
             profile = (self.app.cfg.get("game", {}).get("profiles") or {}).get(item["profile"], {})
             if not profile.get("verified") or not profile.get("evidence"):
@@ -442,22 +448,44 @@ class Marathon:
     def run(self) -> str:
         self.job_id = self.app.store.add_marathon_job(self.account, self.instance, self.plan, str(self.dir))
         try:
-            # Network/conversion work never holds an emulator lease and never silently uses a pending update.
+            # Synchronize before acquiring the device. Automatic publication
+            # keeps previous releases available when conversion is incomplete.
             sync = getattr(self.app, "sync", None)
-            if sync is not None and (self.plan.get("sync_before_start") or sync.due()):
-                result = sync.sync(trigger="plan" if self.plan.get("sync_before_start") else "schedule")
-                pending = self.app.store.query("SELECT id FROM changes WHERE workflow='upstream-sync' AND status IN ('proposed','waiting_user')")
-                if result.status not in ("merged", "unchanged") or result.details.get("errors") or pending:
-                    self.stop_reason = f"上游同步尚未就绪：{result.status}；请先处理同步报告/待审批更新"
-                    self.write_summary(final=True)
-                    self.app.store.update_marathon_job(self.job_id, "stopped", self.stop_reason, str(self.dir))
-                    return self.stop_reason
+            cfg = getattr(self.app, "cfg", {}) or {}
+            auto_publish = bool((cfg.get("upstream") or {}).get("auto_publish", True))
+            sync_issue = ""
+            checked_sync = False
+            if sync is not None:
+                try:
+                    if self.plan.get("sync_before_start") or sync.due():
+                        checked_sync = True
+                        result = sync.sync(trigger="plan" if self.plan.get("sync_before_start") else "schedule")
+                        if result.status not in ("merged", "unchanged") or result.details.get("errors"):
+                            sync_issue = str(getattr(result, "message", "") or result.status)
+                except Exception as error:
+                    checked_sync = True
+                    sync_issue = f"{type(error).__name__}: {error}"
+            pending = self.app.store.query("SELECT id FROM changes WHERE workflow='upstream-sync' AND status IN ('proposed','waiting_user')")
+            if checked_sync and not auto_publish and (sync_issue or pending):
+                self.stop_reason = "上游同步尚未就绪，请先处理同步报告或待审批更新"
+                self.write_summary(final=True)
+                self.app.store.update_marathon_job(self.job_id, "stopped", self.stop_reason, str(self.dir))
+                return self.stop_reason
+            if sync_issue:
+                self._warn(f"上游同步未完成，继续使用已有可运行版本。{sync_issue}")
+            if auto_publish and pending:
+                self._warn("仍有上游候选待处理，继续使用已有可运行版本")
             with self.app.supervisor.execution(self.instance, f"marathon:{self.account}") as lease:
                 self.lease = lease
                 return self._run_locked()
         except BaseException:
             self.app.store.update_marathon_job(self.job_id, "error", self.stop_reason or "计划启动/执行异常", str(self.dir))
             raise
+
+    def _warn(self, message):
+        if message not in self.warnings:
+            self.warnings.append(message)
+            self.app.store.event("warn", "marathon", message)
 
     def _skip(self, item, reason):
         self._record({"workflow": item["workflow"], "status": "skipped", "reason": reason,
@@ -620,6 +648,7 @@ class Marathon:
             "updated": _dt.datetime.now().isoformat(timespec="seconds"),
             "hours": round((self.clock() - self.started) / 3600, 2), "rounds": self.rounds,
             "finished": final, "stop_reason": self.stop_reason, "samples": self.samples,
+            "warnings": self.warnings,
             "unknown_screens": self.unknown_contexts,
             "workflows": {k: vars(v) for k, v in self.totals.items()},
         }
@@ -629,7 +658,8 @@ class Marathon:
         lines = [f"# 连续日常 {data['started']}", "",
                  f"- 已运行 {data['hours']} 小时，{self.rounds} 轮；" + (
                      f"已停止：{self.stop_reason}" if final else "还在跑"),
-                 f"- 留下的样本截图：{self.samples} 张（samples/）", "",
+                 f"- 留下的样本截图：{self.samples} 张（samples/）",
+                 *[f"- 提示 {warning}" for warning in self.warnings], "",
                  "| 工作流 | 执行 | 执行失败 | 业务完成 | 阻塞/跳过 | 用时(分) | 计数 | 最后一次 |",
                  "|---|---:|---:|---:|---:|---:|---|---|"]
         for k, v in self.totals.items():
