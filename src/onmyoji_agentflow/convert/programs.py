@@ -9,6 +9,7 @@ import ast
 import hashlib
 import json
 import re
+import warnings
 from pathlib import Path
 
 from ..yamlio import dump_yaml, load_yaml
@@ -138,7 +139,15 @@ def oas_navigation_fingerprint(root: Path) -> str:
 
 
 def _python_imports(root: Path, path: Path, text: str):
-    tree = ast.parse(text, filename=path.relative_to(root).as_posix())
+    # Parse untrusted upstream source without surfacing legacy SyntaxWarnings
+    # from strings and docstrings. These warnings do not affect the AST or
+    # converter behavior, and are common in upstream Windows-path examples.
+    # Leave other SyntaxWarnings visible, and keep syntax failures visible to
+    # the existing caller.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=r"invalid escape sequence.*",
+                                category=SyntaxWarning)
+        tree = ast.parse(text, filename=path.relative_to(root).as_posix())
     for node in ast.walk(tree):
         names = []
         if isinstance(node, ast.Import):
