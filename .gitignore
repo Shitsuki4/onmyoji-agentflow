@@ -5,4 +5,7 @@ build/
 dist/
 .venv/
 .pytest_cache/
+/.pytest-*/
+/.tmp/
+/.work/
 *.log

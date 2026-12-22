@@ -10,6 +10,7 @@ assttyys_autojs: MIT License, Copyright (c) 2019 Chaos.
 """
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from ..yamlio import dump_yaml, load_yaml
@@ -23,6 +24,7 @@ class Funcs:
     def __init__(self, conv_dir: Path):
         self.dir = conv_dir
         self.colors = load_yaml(conv_dir / "colors.yaml")["resources"]
+        self.changed_color_names: set[str] = set()
         self._cache: dict[int, dict] = {}
 
     def f(self, fid: int) -> dict:
@@ -40,6 +42,10 @@ class Funcs:
         if o.get("detect_points"):
             return {"colors": o["detect_points"]}
         raise KeyError(f"func {fid} operator {idx} has no detection")
+
+    def color_changed(self, fid: int, idx: int) -> bool:
+        operator = self.op(fid, idx)
+        return operator.get("detect") in self.changed_color_names
 
     def rect(self, fid: int, idx: int, k: int = 0) -> list:
         return self.op(fid, idx)["oper"][k]["rect"]
@@ -125,7 +131,33 @@ LIMITS = {"timeout_s": 4 * 3600, "unknown_timeout_s": 60, "stuck_timeout_s": 120
 COURTYARD = {"all": [{"text": "式神录", "region": [1080, 640, 110, 55]},
                      {"text": "阴阳寮", "region": [515, 640, 120, 55]}]}
 COURTYARD_EXPLORE = {"text": "探索", "region": [250, 120, 900, 230]}   # the 探索 lantern (skips the chat ticker)
-EXPLORE_MAP = {"res": "探索地图界面"}
+EXPLORE_MAP_COMPAT = {
+    "type": "colors",
+    "points": [[36, 36, "#f7e3a5"], [117, 26, "#f7efb5"],
+                 [1164, 25, "#d6b289"], [1223, 23, "#d6ad86"],
+                 [1165, 157, "#c4ae89"]],
+    "desc": "MuMu 12 1280x720 探索地图兼容标记，避开动态角色或引导覆盖的像素点",
+}
+# The same MuMu account can render the exploration map in two stable colour
+# grades.  Keep separate anchors so a dark map does not force a global
+# similarity reduction that would create false positives on other screens.
+EXPLORE_MAP_COMPAT_DARK = {
+    "type": "colors",
+    "points": [[36, 36, "#b8a97a"], [117, 26, "#bbb289"],
+               [1164, 25, "#a18566"], [1223, 23, "#9f8263"],
+               [1165, 157, "#938363"]],
+    "desc": "MuMu 12 1280x720 暗色探索地图兼容标记，来自稳定实机截图",
+}
+EXPLORE_MAP = {"any": [
+    {"res": "探索地图界面"},
+    {"res": "探索地图界面_实机兼容"},
+    {"res": "探索地图界面_实机兼容_暗色"},
+]}
+CHAPTER_TITLE = {"any": [
+    {"find": "探索_主线章节标题", "pick": "last"},
+    {"text": "", "pattern": r"第[一二三四五六七八九十百零两0-9]+章",
+     "region": [1040, 200, 240, 400], "pick": "last"},
+]}
 # 「确定要退出游戏？」 (a back press too many in the courtyard): always answer 取消
 EXIT_DIALOG_STATE = {
     "id": "exit_dialog", "desc": "「确定要退出游戏？」弹框，点取消",
@@ -147,7 +179,9 @@ def nav_states(guard: str, target: str, target_rect: list, target_desc: str) -> 
          "when": {"all": [{"expr": guard}, COURTYARD, COURTYARD_EXPLORE]},
          "do": [{"click_found": True, "offset": [-12, -8, 12, 8], "delay": 2500}], "max_repeat": 3},
     ], {f"nav_{target}": {"type": "click", "rect": target_rect,
-                          "desc": f"探索大地图底部「{target_desc}」入口（新版界面实机坐标）"}}
+                          "desc": f"探索大地图底部「{target_desc}」入口（新版界面实机坐标）"},
+        "探索地图界面_实机兼容": EXPLORE_MAP_COMPAT,
+        "探索地图界面_实机兼容_暗色": EXPLORE_MAP_COMPAT_DARK}
 
 
 # 八岐大蛇 challenge screen: layer list on the left (壹..陆), text centres measured by OCR on the real device
@@ -172,6 +206,19 @@ def build_orochi(F: Funcs) -> dict:
          "do": [{"click_found": True, "offset": [-20, -10, 20, 10], "delay": 1000}, {"set": {"layer_set": 1}}],
          "max_repeat": 2}
         for n, cn in ((7, "柒"), (8, "捌"), (9, "玖"), (10, "拾"))]
+    # A specified layer is a safety boundary.  The challenge button belongs to
+    # whichever layer the game currently has selected, so it must stay
+    # disabled until the requested layer has been positively selected.
+    challenge_layer_ready = {"expr": "layer == 0 or layer_set == 1"}
+    challenge_screen = {"any": [F.when(6, k) for k in range(len(F.f(6)["operators"]))]}
+    layer_selection_required = {
+        "id": "layer_selection_required",
+        "desc": "指定御魂层未识别，阻止挑战当前选中层",
+        "when": {"all": [challenge_screen, {"expr": "layer > 0 and layer_set == 0"}]},
+        "do": [{"stop": {"reason": "未识别到指定御魂层，已阻止挑战当前选中层",
+                               "result": "blocked", "verified": False}}],
+        "max_repeat": 1,
+    }
     return {
         "format": 1, "name": "orochi", "title": "御魂（个人）",
         "desc": "在御魂挑战界面反复挑战，达到次数或体力不足时停止。对应 assttyys 方案「个人御魂」里的 001 准备、002 退出结算、006 御魂/御灵/秘闻挑战。",
@@ -188,15 +235,19 @@ def build_orochi(F: Funcs) -> dict:
         "states": common_battle_states(F) + layer_states + [
             # back on the challenge screen with every run used: the last battle is over, stop
             {"id": f"challenge_done_{k}", "desc": "挑战界面，次数已打满，结束", "from": f"assttyys 006 #{k}",
-             "when": {"all": [F.when(6, k), {"expr": "runs >= max_runs and (pending == 0 or started == 1)"}]},
+             "when": {"all": [F.when(6, k), challenge_layer_ready,
+                               {"expr": "runs >= max_runs and (pending == 0 or started == 1)"}]},
              "do": [{"set": BACK_COUNT, "first": True}, {"wait": 1500}],
              "max_repeat": 2, "on_repeat": "stop", "repeat_reason": "挑战次数已打满，停止"}
             for k in range(len(F.f(6)["operators"]))
         ] + [
+            layer_selection_required,
+        ] + [
             {"id": f"challenge_{k}", "desc": "挑战界面，点挑战", "from": f"assttyys 006 #{k}",
              # assttyys 006: if the challenge screen is still there after 3 clicks, stop
              # (the second half keeps retrying the last click while the battle has not started)
-             "when": {"all": [F.when(6, k), {"expr": "runs < max_runs or (pending == 1 and started == 0)"}]},
+              "when": {"all": [F.when(6, k), challenge_layer_ready,
+                               {"expr": "runs < max_runs or (pending == 1 and started == 0)"}]},
              "do": [{"set": BACK_COUNT, "first": True}, F.click(6, k),
                     {"inc": "runs", "first": True}, {"set": CLICKED, "first": True}],
              "max_repeat": 3, "on_repeat": "stop", "repeat_reason": "连续 3 次点挑战没反应（可能体力不足），停止",
@@ -374,7 +425,7 @@ def build_exploration(F: Funcs) -> dict:
     explore_map = F.when(14, 0)
     leave = [F.click(14, 0, 3), {"set": {"exit_requested": 1}}]
     reset_visit = {"swipes": 0, "label_retries": 0, "exit_requested": 0}
-    chapter_screen = {"any": [F.when(14, 4), F.when(14, 3), {"res": "探索地图界面"}]}
+    chapter_screen = {"any": [F.when(14, 4), F.when(14, 3), EXPLORE_MAP]}
     boss_icon = {"find": "探索_挑战BOSS"}
     challenge_icon = {"find": "探索_挑战"}
     challenge = {"click_found": True, "offset": icon_off, "delay": op0[0]["delay"]}
@@ -461,14 +512,14 @@ def build_exploration(F: Funcs) -> dict:
          "do": [{"click": {"x_param": "chapter_x", "y_param": "chapter_y"}, "delay": 1000, "recheck": True},
                 {"set": {"tab_clicks": 0}}], "max_repeat": 5},
         {"id": "chapter_last", "desc": "探索大地图，点「主线」列表里最下面（最新）的一章", "from": "assttyys 014 #1（按新版界面改写）",
-         "when": {"all": [{"res": "探索地图界面"}, {"find": "探索_主线章节标题", "pick": "last"}]},
+          "when": {"all": [EXPLORE_MAP, CHAPTER_TITLE]},
          "do": [{"click_found": True, "offset": [-12, 2, 10, 12], "delay": 1000}, {"set": {"tab_clicks": 0}}],
          "max_repeat": 5},
         {"id": "chapter_tab", "desc": "探索大地图，章节列表没显示：点右侧「主线」标签",
-         "when": {"all": [{"res": "探索地图界面"}, {"expr": "tab_clicks < 2"}]},
+          "when": {"all": [EXPLORE_MAP, {"expr": "tab_clicks < 2"}]},
          "do": [{"click": "main_tab", "delay": 1000}, {"inc": "tab_clicks"}], "max_repeat": 3},
         {"id": "chapter_map", "desc": "探索大地图，认不出章节列表时按固定坐标点章节（可改 chapter_xy）",
-         "when": {"res": "探索地图界面"},
+          "when": EXPLORE_MAP,
          "do": [{"click": "chapter_xy", "delay": 1000}, {"set": {"tab_clicks": 0}}], "max_repeat": 5},
         dict(EXIT_DIALOG_STATE),
         {"id": "nav_courtyard", "desc": "在庭院，点「探索」灯笼进探索大地图",
@@ -476,7 +527,12 @@ def build_exploration(F: Funcs) -> dict:
          "do": [{"click_found": True, "offset": [-12, -8, 12, 8], "delay": 2500}], "max_repeat": 3},
         {"id": "nav_courtyard_sakura", "desc": "在樱花庭院，点「探索」灯笼进探索大地图",
          "from": "assttyys 029，新版实机庭院",
-         "when": {"all": [{"expr": "rounds < max_rounds"}, {"text": "加成", "region": [345, 15, 80, 80]},
+         # The normal courtyard can also display the small 「加成」 badge,
+         # so the source-specific Sakura branch must exclude the normal
+         # courtyard markers before it can own the click.
+         "when": {"all": [{"expr": "rounds < max_rounds"},
+                          {"not": {"any": COURTYARD["all"]}},
+                          {"text": "加成", "region": [345, 15, 80, 80]},
                           {"text": "召唤", "region": [1000, 145, 150, 130]},
                           {"text": "探索", "region": [590, 120, 170, 135]}]},
          "do": [{"click_found": True, "offset": [-12, -8, 12, 8], "delay": 2500, "recheck": True}], "max_repeat": 3},
@@ -486,6 +542,8 @@ def build_exploration(F: Funcs) -> dict:
         "desc": "探索时优先挑战首领，小怪可按经验或掉落筛选。找不到目标时滑动地图，达到上限后退出重进。",
         "resources": ["assttyys/colors.yaml"],
         "inline_resources": {
+            "探索地图界面_实机兼容": EXPLORE_MAP_COMPAT,
+            "探索地图界面_实机兼容_暗色": EXPLORE_MAP_COMPAT_DARK,
             "chapter_xy": {"type": "click", "rect": [1111, 464, 1131, 478],
                            "desc": "认不出章节列表时点的章节坐标，默认 1121,471（新版界面「主线」列表第三行）"},
             "main_tab": {"type": "click", "rect": [1096, 178, 1120, 194], "desc": "探索大地图右侧「主线」标签"},
@@ -551,12 +609,13 @@ def build_daily_rewards(F: Funcs) -> dict:
          "when": FRIEND_TITLE, "do": [{"wait": 1500}], "max_repeat": 4},
         {"id": "all_done", "desc": "庭院，邮件和友情点都领过了，结束",
          "when": {"all": [{"expr": "mail_done == 1 and friend_done == 1"}, COURTYARD]},
-         "do": [{"stop": "补给领完了（邮件附件 + 好友友情点）"}]},
+         "do": [{"stop": {"reason": "补给领取流程结束（邮件附件 + 好友友情点），需核对奖励回执",
+                                "result": "unknown", "verified": False}}]},
         {"id": "open_mail", "desc": "庭院，点右上角邮箱",
          "when": {"all": [{"expr": "mail_done == 0"}, COURTYARD]},
          "do": [{"click": "mail_icon", "delay": 2000}], "max_repeat": 3},
         {"id": "open_friends", "desc": "庭院，点底部「好友」",
-         "when": {"all": [{"expr": "friend_done == 0"}, COURTYARD]},
+         "when": {"all": [{"expr": "mail_done == 1"}, {"expr": "friend_done == 0"}, COURTYARD]},
          "do": [{"click": "friend_icon", "delay": 2000}], "max_repeat": 3},
         {"id": "leave_explore_map", "desc": "在探索大地图，返回庭院",
          "when": EXPLORE_MAP, "do": [{"back": True, "delay": 2000}], "max_repeat": 3},
@@ -571,6 +630,8 @@ def build_daily_rewards(F: Funcs) -> dict:
         "vars": {"mail_done": 0, "friend_done": 0, "mail_clicks": 0, "friend_clicks": 0, "claimed": 0},
         "limits": {**LIMITS, "unknown_timeout_s": 30},
         "inline_resources": {
+            "探索地图界面_实机兼容": EXPLORE_MAP_COMPAT,
+            "探索地图界面_实机兼容_暗色": EXPLORE_MAP_COMPAT_DARK,
             "mail_icon": {"type": "click", "rect": [1144, 35, 1164, 55], "desc": "庭院右上角邮箱"},
             "friend_icon": {"type": "click", "rect": [897, 640, 917, 660], "desc": "庭院底部「好友」"},
         },
@@ -582,13 +643,58 @@ def build_home(F: Funcs) -> dict:
     """Back to the courtyard from wherever the game is (used between workflows by ``oaf marathon``)."""
     settle = [s for s in common_battle_states(F) if s["id"].startswith("settle") or s["id"] in ("battle_manual", "in_battle")]
     leave = [F.click(14, 0, 3), F.click(14, 0, 4)]
+    # Home only needs to confirm arrival. Keep its narrow MuMu lantern fallback
+    # separate from the broad Explore target used to navigate other courtyard skins.
+    courtyard = {"all": [
+        {"any": [COURTYARD, {"all": [
+            {"text": "探索", "region": [620, 90, 120, 110]},
+            {"text": "召唤", "region": [1040, 150, 130, 100]}]}]},
+        {"not": {"any": [
+            {"text": "每日一签", "region": [450, 150, 380, 250]},
+            {"text": "累计奖励", "region": [440, 470, 390, 100]},
+            {"text": "获得奖励", "region": [400, 120, 480, 250]}]}},
+    ]}
     states = [
-        dict(EXIT_DIALOG_STATE),
         REWARD_HOME,
-        {"id": "courtyard", "desc": "已在庭院，结束", "when": COURTYARD, "do": [{"stop": "已回到庭院"}]},
+        {"id": "daily_sign_result",
+         "when": {"all": [
+             {"text": "", "pattern": r"第\s*\d+\s*签", "region": [440, 90, 230, 85]},
+             {"text": "累计奖励", "region": [440, 470, 390, 100]}]},
+         "do": [{"click": [858, 96, 885, 123], "delay": 1200}], "max_repeat": 2},
+        {"id": "food_box_dialog",
+         "when": {"all": [
+             {"text": ["体力食盒", "体刀食盒", "经验酒壶"], "region": [450, 85, 380, 100]},
+             {"text": "当前存储", "region": [490, 170, 330, 80]}]},
+         "do": [{"click": [960, 150, 990, 180], "delay": 1000}], "max_repeat": 2},
+        {"id": "guild_home",
+         "when": {"all": [
+             {"any": [{"text": "集体任务", "region": [0, 130, 200, 110]},
+                      {"text": "装扮", "region": [1180, 210, 100, 100]}]},
+             {"text": "寮信息", "region": [1130, 640, 150, 80]}]},
+         "do": [{"click": [35, 25, 55, 50], "delay": 1600}], "max_repeat": 2},
+        {"id": "known_task_or_realm_page",
+         "when": {"any": [
+             {"text": "花合战", "region": [90, 15, 150, 60]},
+             {"text": "式神育成", "region": [80, 15, 180, 65]},
+             {"text": "进入好友结界寄养式神", "region": [700, 95, 370, 60]}]},
+         "do": [{"click": [30, 28, 55, 50], "delay": 1800}], "max_repeat": 4},
+        {"id": "realm_home",
+         "when": {"all": [
+             {"text": "结界卡", "region": [875, 280, 80, 130]},
+             {"any": [{"text": "式神育成", "region": [570, 280, 90, 140]},
+                      {"text": "结界防守", "region": [270, 270, 110, 150]}]}]},
+         "do": [{"click": [35, 25, 55, 50], "delay": 1600}], "max_repeat": 2},
+        dict(EXIT_DIALOG_STATE),
+        {"id": "courtyard", "desc": "已在庭院，结束", "when": courtyard, "do": [{"stop": "已回到庭院"}]},
     ] + settle + [
-        {"id": "explore_chapter", "desc": "在探索章节地图里，点左上返回并确认退出",
-         "when": F.when(14, 0), "do": leave, "max_repeat": 3},
+        {"id": "explore_chapter", "desc": "在探索章节地图或探索大地图里，点左上返回并确认退出",
+         "when": {"any": [F.when(14, 0), EXPLORE_MAP]}, "do": leave, "max_repeat": 3},
+        {"id": "event_pages",
+         "desc": "活动总览 / 活动「祸至无日」主页 / 祸主降临页：返回键不管用（还会弹退出游戏），点左上角返回",
+         "when": {"any": [
+             {"text": ["祸主降临", "活动总览"], "region": [150, 18, 140, 42]},
+             {"text": ["笼梦礼帖", "解厄商店"], "region": [980, 620, 260, 80]}]},
+         "do": [{"click": [35, 30, 55, 50], "delay": 3000}], "max_repeat": 4},
     ]
     return {
         "format": 1, "name": "home", "title": "回到庭院",
@@ -598,24 +704,84 @@ def build_home(F: Funcs) -> dict:
         "params": {},
         "vars": {"backs": 0, "runs": 0, "done": 0, "losses": 0, "pending": 0, "started": 0},
         "limits": {**LIMITS, "unknown_timeout_s": 20},
+        "inline_resources": {
+            "探索地图界面_实机兼容": EXPLORE_MAP_COMPAT,
+            "探索地图界面_实机兼容_暗色": EXPLORE_MAP_COMPAT_DARK,
+        },
         "states": states,
     }
 
 
-REWARD_HOME = {"id": "reward_popup", "desc": "「获得奖励」弹窗，点空白处关掉", "when": REWARD_POPUP,
+def builder_color_dependencies(conv_dir: str | Path) -> dict[str, set[str]]:
+    """Inspect builder outputs to find actual shared color names they reference."""
+    F = Funcs(Path(conv_dir))
+    names = set(F.colors)
+    dependencies = {}
+
+    def collect(value, found):
+        if isinstance(value, str) and value in names:
+            found.add(value)
+        elif isinstance(value, dict):
+            for child in value.values():
+                collect(child, found)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                collect(child, found)
+
+    for name, builder in BUILDERS.items():
+        found = set()
+        collect(builder(F), found)
+        dependencies[name] = found
+    return dependencies
+
+
+REWARD_HOME = {"id": "reward_popup", "desc": "「获得奖励」弹窗，先关闭前景弹窗再导航", "when": REWARD_POPUP,
                "do": [{"click": [540, 630, 740, 690], "delay": 1200}], "max_repeat": 5}
 
 BUILDERS = {"orochi": build_orochi, "realm_raid": build_realm_raid, "exploration": build_exploration,
             "daily_rewards": build_daily_rewards, "home": build_home}
 
 
-def build_all(conv_dir: str | Path, out_dir: str | Path) -> list[Path]:
+GENERATED_BY_FUNC = {
+    "orochi": {1, 2, 6},
+    "realm_raid": {1, 2, 8, 9},
+    "exploration": {1, 2, 14},
+    "daily_rewards": set(),
+    "home": {1, 2, 14},
+}
+
+
+def changed_generated_names(func_ids: set[int], changed_resources: set[str] | None = None) -> set[str]:
+    selected = {name for name, dependencies in GENERATED_BY_FUNC.items() if dependencies & func_ids}
+    if changed_resources:
+        selected.update(BUILDERS)
+    return selected
+
+
+def builder_version_fingerprint() -> str:
+    """Hash builder code and its task dependency declaration for catalog invalidation."""
+    return hashlib.sha256(Path(__file__).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def build_all(conv_dir: str | Path, out_dir: str | Path, *, names: list[str] | None = None,
+              existing: bool = False) -> list[Path]:
     F = Funcs(Path(conv_dir))
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     written = []
+    selected = set(BUILDERS) if names is None else set(names)
+    unknown = selected - set(BUILDERS)
+    if unknown:
+        raise ValueError("unknown generated workflow(s): " + ", ".join(sorted(unknown)))
     for name, fn in BUILDERS.items():
+        if name not in selected:
+            continue
         p = out / f"{name}.yaml"
         p.write_text(HEADER + dump_yaml(fn(F)), encoding="utf-8")
         written.append(p)
+    if not existing:
+        for name in set(BUILDERS) - selected:
+            p = out / f"{name}.yaml"
+            if not p.is_file():
+                raise ValueError(f"incremental workflow baseline missing: {p.name}")
     return written

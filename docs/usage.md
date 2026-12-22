@@ -4,27 +4,78 @@
 
 ## 连接 MuMu 12
 
-推荐使用横屏 1280×720、DPI 240 和默认画面样式。游戏运行时用 `oaf devices` 确认实例，再运行 `oaf screenshot shot.png` 检查截图。识别不稳定时，优先核对截图尺寸、游戏页面和游戏内特效。其他分辨率即使能缩放，也可能影响取色和模板匹配。
+推荐使用横屏 1280×720、DPI 240 和默认画面样式。游戏运行时用 `oaf devices` 确认实例，再运行 `oaf screenshot shot.png` 检查截图。通过 `oaf --home <目录> ...` 或环境变量 `OAF_HOME` 可指定数据目录。
 
-自动查找失败时，在 `config.yaml` 中将 `mumu_root` 设为本机的 `MuMu` 或 `MuMuPlayer-12.0` 安装目录。多开可以按实例编号配置。通过 ADB 直连时，使用 `IP:端口` 形式的序列号。
+Windows 默认数据目录为 `%LOCALAPPDATA%\onmyoji-agentflow`。常用数据包括本机配置、版本化工作区、运行截图与日志、同步报告和上游源码缓存。
 
-```yaml
-instances:
-  - {name: main, mumu_id: 0, method: auto}
-  - {name: alt, mumu_id: 1, method: auto}
+## 增量同步两个上游
+
+来源是 [zzliux/assttyys_autojs](https://github.com/zzliux/assttyys_autojs) 与 [nearaura/OnmyojiAutoScript](https://github.com/nearaura/OnmyojiAutoScript)。首次默认配置启用两个仓库，跟随 `master` 分支，并设置成功转换自动发布和每 24 小时同步。上游仓库仍需由某个项目进程运行同步循环。
+
+```powershell
+oaf sync check
+oaf sync
+oaf sync status
+oaf sync show
 ```
 
-通过 `-i alt` 选择第二个实例，例如 `oaf run orochi -i alt --observe --seconds 30`。需要将 MuMu 的触摸输入切换到 ADB 时，在对应实例配置中设置 `nemu_touch: adb`。
+`oaf sync check` 查看远端分支提交，`oaf sync` 拉取并转换两个上游。可用 `--only oas` 或 `--only assttyys` 单独指定来源，用 `--offline` 检查现有缓存。程序目录记录每项入口、传递源码依赖、配置、识别数据和图片的指纹。无关任务和已处理的同指纹任务不会仅因上游产生新提交就重新翻译。
 
-Windows 默认数据目录为 `%LOCALAPPDATA%\onmyoji-agentflow`。可用 `oaf --home <目录> ...` 或环境变量 `OAF_HOME` 指定目录。
+自动同步主线在工作流格式、资源引用、安全保护和合并检查通过后发布。失败不会激活不完整的新版本。工作流所引用的资源按内容指纹保存，使此前发布版本的 workflow 和 recognition resources 保持配套。少数需要模型转换的脚本在模型未配置时进入 `waiting_agent`，这表示任务尚未转换完成。
 
-| 路径 | 内容 |
-| --- | --- |
-| `config.yaml` | 本机配置 |
-| `workspace/` | 工作流和识别资源，使用 Git 管理变更 |
-| `runs/` | 运行记录、诊断和截图 |
-| `sync-reports/` | 上游同步报告 |
-| `upstream-src/` | 上游源码缓存 |
+持续运行可以选择以下入口之一
+
+```powershell
+oaf web
+```
+
+或
+
+```powershell
+oaf sync --loop
+```
+
+打开网页、stdio MCP 或 HTTP MCP 宿主时，项目会在宿主进程内部启动后台线程，按照配置执行定时同步。同步失败时会在 5 分钟后重试，连续失败逐次加倍，最长间隔 6 小时。成功同步后恢复配置的检查周期。无需安装或依赖 Windows 服务、计划任务。宿主停止时检查暂停，重新启动后根据数据库中的上次同步记录判断是否到期。
+
+手动运行 `oaf programs compile` 和 `oaf programs propose` 默认仍创建候选审核项。这一兼容行为适用于单独请求的提案，不能据此推断 `oaf sync` 的发布方式。默认 `max_per_sync: null`。可用 `oaf config get upstream` 查询配置。
+
+设置或恢复同步间隔可运行，
+
+```powershell
+oaf config set upstream.schedule.enabled true
+oaf config set upstream.schedule.interval_hours 24
+```
+
+关闭定时检查时，后续启动也会保留该选择。手动执行 `oaf sync` 和面板里的立即同步仍然可用。
+
+网页面板只接受 loopback 地址。默认地址是 `127.0.0.1`。使用其他地址启动会报错，避免把状态和控制入口暴露给局域网。
+
+## 查看和处理转换队列
+
+```powershell
+oaf programs list
+oaf programs list --source oas
+oaf programs list --status waiting_agent
+oaf programs compile --limit 2
+oaf programs compile --id 24 --retry
+```
+
+`compile --id` 只处理指定编号。`--retry` 对明确失败、阻断或拒绝的任务发起重试。完整源代码可以使用 `oaf programs source --id 24` 查看任务清单，或通过 `--path <清单路径> --offset <偏移> --chars <长度>` 分段读取。转换记录按指纹保存，可对相同输入继续处理。
+
+没有模型时，固定内置转换器及固定指纹转换配方仍可工作。没有专用转换器或仍需语义转换的任务会留在 `waiting_agent`，预算耗尽时会标为 `budget`。转换失败保留上一个已发布工作流和它的不可变资源。手动转换候选仍可通过 `oaf approve <编号>` 批准，或用 `oaf reject <编号>` 拒绝。自动同步发布不等待用户逐候选确认。
+
+自动发布只确认离线结构与安全条件。它不证明全部上游分支已转换，也不代替游戏运行结果。真实运行中包含购买、召唤等敏感操作时，仍须遵循相应用户确认和游戏资源预算规则。
+
+## 查看版本与回退
+
+```powershell
+oaf sync status
+oaf sync show
+oaf sync rollback
+oaf sync rollback 12
+```
+
+同步回退通过保留 Git 历史的新提交，将指定同步登记的变更恢复。后续要再次应用同一上游提交时，可显式运行 `oaf sync --force`。单次同步涉及多个发布提交时，回退一并处理该次同步登记的已发布提交。
 
 ## 运行与排查
 
@@ -37,67 +88,28 @@ oaf run orochi -p max_runs=5
 oaf status
 ```
 
-`--observe` 只识别画面，`--trial` 限制输入操作次数，`max_runs` 限制正式运行的场次。出现未知画面时，查看运行截图并核对账号前置条件。游戏或模拟器崩溃、画面长时间无响应时，先确认设备恢复和当前页面，再从观察模式重新开始。
+`--observe` 只识别画面，`--trial` 限制输入操作次数，`max_runs` 限制正式运行的场次。计划预览不会点击设备。单项上游任务尚未转换时会在预览中显示阻塞，已发布的其他工作流仍可继续使用。查看 [日常周常编排](日常周常编排.md)。
 
-| 工作流 | 常用参数 |
-| --- | --- |
-| `orochi` | `max_runs`、`layer`（1 到 10，0 表示沿用当前层） |
-| `realm_raid` | `max_runs`、`weak_first`、`wins_per_page`、`auto_refresh`、`max_refresh`、`min_win_pct` |
-| `exploration` | `max_rounds`、`max_swipes` |
+`oaf marathon --plan ...` 在运行前可按需要同步上游。同步故障或新版本转换未完成时，自动发布路径可以继续使用已有版本。以已配置的大模型与预算为前提，卡住、循环、无进度、识别失败和异常可进入有限故障诊断与修复。
 
-工作流定义和可用参数见 [内置 YAML](../src/onmyoji_agentflow/data/workflows/)。
-
-`oaf marathon --plan all --preview` 会先列出计划内的任务、冷却与阻塞原因。使用自定义计划或恢复运行时，按对应计划说明操作。[日常周常编排](日常周常编排.md)
-
-## 确认与回退
-
-`oaf web` 启动本机面板，默认地址为 `http://127.0.0.1:8765`。也可通过命令行处理待确认事项。
-
-| 命令 | 用途 |
-| --- | --- |
-| `oaf confirm <编号> yes` 或 `oaf confirm <编号> no` | 回答某次敏感操作确认 |
-| `oaf approve <编号>` | 批准待审的修复、同步或转换 |
-| `oaf reject <编号>` | 拒绝待审变更 |
-| `oaf revert <编号>` | 撤销已合并的变更 |
-
-## 配置诊断模型
-
-模型配置可选。需要截图诊断时，给支持图片输入的 OpenAI 兼容模型设置 `vision: true`。
-
-```yaml
-llm:
-  providers:
-    - name: openai
-      base_url: "https://api.openai.com/v1"
-      model: gpt-4o-mini
-      vision: true
-      enabled: true
-  budget:
-    daily_tokens: 1000000
+```powershell
+oaf handoffs list
+oaf handoffs show --id 7
+oaf handoffs diagnose --id 7
 ```
 
-在终端用 `oaf key set openai` 保存密钥，也可用环境变量 `OAF_KEY_OPENAI` 临时提供。列表中的供应商按配置顺序尝试。用量上限默认不限，可用 `oaf config get llm.budget` 查看。没有可用模型时，工作流仍可运行，异常由运行记录供人工排查。
+交接包包含当前工作流、来源版本、截图和状态及结构化事件。来源指纹可用于到程序目录定位源码快照。目前运行时模型请求还未自动携带完整的关联源码、资源和完整运行日志，诊断能力也受模型可用性、预算与既有修复审批规则限制。对账未知的消费操作不会盲目重跑。
 
-## 接入 MCP
+## 配置模型与 MCP
 
-确保客户端能找到 `oaf`。从虚拟环境安装时，可用 `Get-Command oaf` 查出路径，并在客户端配置中使用该绝对路径。
+模型配置是可选项。需要截图诊断时，应选择支持图片输入并启用 `vision: true` 的模型。API key 使用 `oaf key set <供应商名>` 保存。模型未启用时，游戏运行和固定转换器仍可用，待翻译程序由已有源码队列保存。
 
 ```bash
 codex mcp add onmyoji -- oaf mcp
 claude mcp add -s user onmyoji -- oaf mcp
 ```
 
-本机共享服务可用 `oaf mcp --http` 启动，默认端点为 `http://127.0.0.1:8766/mcp`。设置 `OAF_MCP_TOKEN` 后，客户端需提供对应的 Bearer 令牌。客户端可列实例、截图、观察工作流、查看日志和待审变更。支持交互确认的 stdio 客户端可在对话中提示用户。HTTP 连接的敏感操作和修复确认由用户在本机面板或终端处理。[Agent 操作说明](../skills/onmyoji-agentflow/SKILL.md)
-
-## 同步上游
-
-```powershell
-oaf sync check
-oaf sync
-oaf sync status
-```
-
-同步前先处理工作区中未提交的改动。同步会转换资源并验证候选。涉及工作流或正在使用的识别资源时，按待审事项处理。可通过 `oaf sync show` 查看报告，并用 `oaf sync rollback` 回退已合并的同步。[转换、同步和接管说明](上游统一转换与接管.md)
+HTTP MCP 可用 `oaf mcp --http` 启动，默认端点为 `http://127.0.0.1:8766/mcp`。更多同步策略和状态说明见 [上游统一转换与接管](上游统一转换与接管.md)。
 
 ## 本地开发
 
@@ -105,5 +117,3 @@ oaf sync status
 python -m pip install -e ".[test]"
 python -m pytest -q
 ```
-
-工作流字段示例见 [内置 YAML](../src/onmyoji_agentflow/data/workflows/)，跨平台检查见 [GitHub Actions](https://github.com/Shitsuki4/onmyoji-agentflow/actions)。

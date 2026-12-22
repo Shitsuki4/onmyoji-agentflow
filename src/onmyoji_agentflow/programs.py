@@ -1,15 +1,19 @@
 """Resumable upstream program -> format:1 compiler, shared by sync/CLI/MCP.
 
 Source commits and input digests are pinned. Failed/incomplete/oversized jobs
-stay visible; only validated proposals can enter the existing approval flow.
+stay visible. Configured automatic publication keeps the previous release
+available while an updated translation is being prepared.
 """
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 import tempfile
 import time
 from pathlib import Path
+
+from yaml import YAMLError
 
 from .errors import AgentflowError, BudgetExceeded, LLMError, WorkflowError
 from .llm import parse_json_reply
@@ -47,6 +51,13 @@ resource 的 path 是资源引用，可用 names:[资源名] 只读取相关条�
 最后返回 {"action":"finish","complete":true/false,"unsupported":[],"notes":"...","workflow":{...}}。
 如代码不能完整表达，complete=false。提供源码读取工具不是转换完成的证据。
 """
+
+
+# An omitted flag means a caller is using the historical, manual proposal API.
+# Passing ``auto_publish=None`` explicitly asks the proposal to read
+# ``upstream.auto_publish``.  This keeps external agents safe while allowing
+# the sync/compile path to opt into the configured publishing policy.
+_AUTO_PUBLISH_UNSET = object()
 
 
 def _guard_problem(workflow):
@@ -90,45 +101,106 @@ class Programs:
         self.cfg, self.store, self.ws, self.sup, self.llm = cfg, store, workspace, supervisor, llm
         self.home = Path(home) if home else Path(workspace.path).parent
 
+    def _active_release(self, entry_id, workflow):
+        """Describe the version actually published on main for this entry."""
+        blob = self.ws.read_bytes(f"workflows/{workflow}.yaml", "main")
+        if blob is None:
+            return None
+        try:
+            raw = load_yaml(blob)
+        except (ValueError, YAMLError):
+            return None
+        source = raw.get("source") if isinstance(raw, dict) else None
+        if (not isinstance(source, dict) or source.get("entry_id") != entry_id
+                or source.get("origin") != entry_id.split(":", 1)[0]
+                or not source.get("fingerprint")):
+            return None
+        rows = self.store.query("SELECT id,change_id FROM program_jobs WHERE entry_id=? AND fingerprint=?",
+                                (entry_id, source["fingerprint"]))
+        return {"id": rows[0]["id"] if rows else None, "status": "runnable",
+                "entry_id": entry_id, "workflow": workflow,
+                "fingerprint": source["fingerprint"], "commit": source.get("commit"),
+                "change_id": rows[0]["change_id"] if rows else None}
+
     def index(self, root: Path, base: str):
         """Queue every entry at this immutable snapshot without resetting previous results."""
         pinned = self.ws.git("rev-parse", base)
         counts = {}
+        published_snapshot = pinned == self.ws.head("main")
         for source in ("assttyys", "oas"):
             path = Path(root) / "resources" / "upstream" / source / "programs" / "index.yaml"
             if not path.is_file():
                 continue
             doc = load_yaml(path) or {}
-            current = []
+            current = set()
             for entry in doc.get("entries") or []:
-                current.append((entry["id"], entry["fingerprint"]))
-                status = "pending" if entry["kind"] == "task" else "component"
+                current.add((entry["id"], entry["fingerprint"]))
+                incomplete = entry.get("conversion_status") == "incomplete"
+                status = ("blocked" if incomplete else
+                          "pending" if entry["kind"] == "task" else "component")
+                release = self._active_release(entry["id"], entry["workflow"]) if published_snapshot else None
+                if not incomplete and release and release["fingerprint"] == entry["fingerprint"]:
+                    status = "runnable"
                 self.store.execute("""INSERT INTO program_jobs(entry_id,fingerprint,source,workflow,status,
                     base_commit,entry,note,updated) VALUES (?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(entry_id,fingerprint) DO UPDATE SET base_commit=excluded.base_commit,
-                    entry=excluded.entry,status=CASE WHEN program_jobs.status='superseded'
-                    THEN excluded.status ELSE program_jobs.status END""", (entry["id"], entry["fingerprint"], source, entry["workflow"], status,
+                    entry=excluded.entry,workflow=excluded.workflow,status=CASE WHEN program_jobs.status='superseded'
+                    THEN excluded.status WHEN excluded.status='blocked' THEN 'blocked'
+                    WHEN program_jobs.status='blocked' THEN excluded.status
+                    WHEN excluded.status='runnable' THEN 'runnable'
+                    ELSE program_jobs.status END""", (entry["id"], entry["fingerprint"], source, entry["workflow"], status,
                     pinned, json.dumps(entry, ensure_ascii=False), "", time.time()))
+                if incomplete:
+                    self.store.execute("UPDATE program_jobs SET status='blocked',note=?,updated=? WHERE entry_id=? AND fingerprint=?",
+                                       ("OAS 资源转换不完整，补齐缺失文件后再生成", time.time(),
+                                        entry["id"], entry["fingerprint"]))
+                elif status == "runnable":
+                    self.store.execute("UPDATE program_jobs SET status='runnable',note=? WHERE entry_id=? AND fingerprint=?",
+                                       ("此源码指纹已有发布版本；运行时故障交给 supervisor", entry["id"],
+                                        entry["fingerprint"]))
             for row in self.store.query("SELECT id,entry_id,fingerprint FROM program_jobs WHERE source=?", (source,)):
                 if (row["entry_id"], row["fingerprint"]) not in current:
-                    self.store.execute("UPDATE program_jobs SET status='superseded' WHERE id=?", (row["id"],))
+                    self.store.execute("UPDATE program_jobs SET status='superseded',note=? WHERE id=?",
+                                       ("上游已有新指纹；历史仍可查询，当前发布版本附在同名任务上",
+                                        row["id"]))
             counts[source] = {"tasks": sum(e["kind"] == "task" for e in doc.get("entries", [])),
                               "components": sum(e["kind"] == "component" for e in doc.get("entries", []))}
         return counts
 
-    def list(self, source=None, status=None):
+    def list(self, source=None, status=None, *, include_superseded=False):
+        """List current jobs and retain access to their last published version."""
         rows = self.store.query("""SELECT p.*,c.status AS change_status FROM program_jobs p
-            LEFT JOIN changes c ON c.id=p.change_id WHERE p.status != 'superseded' ORDER BY p.source,p.entry_id""")
+            LEFT JOIN changes c ON c.id=p.change_id ORDER BY p.source,p.entry_id,p.id DESC""")
         out = []
+        releases = {}
         for row in rows:
-            if row["change_status"] in ("merged", "rejected", "reverted"):
-                row["status"] = row["change_status"]
+            entry = json.loads(row.pop("entry"))
+            if entry.get("conversion_status") == "incomplete":
+                row["status"] = "blocked"
+                row["note"] = "OAS 资源转换不完整，补齐缺失文件后再生成"
+            key = row["entry_id"], row["workflow"]
+            if key not in releases:
+                releases[key] = self._active_release(*key)
+            release = releases[key]
+            is_published = bool(release and release["fingerprint"] == row["fingerprint"])
+            if entry.get("conversion_status") != "incomplete" and row["status"] != "superseded":
+                effective = {"merged": "runnable" if is_published else "reverted",
+                             "rejected": "rejected", "reverted": "reverted",
+                             "rolled_back": "rolled_back"}.get(row["change_status"])
+                if effective is None and row["status"] == "runnable" and not is_published:
+                    effective = "pending" if entry["kind"] == "task" else "component"
+                if effective and row["status"] != effective:
+                    self.store.execute("UPDATE program_jobs SET status=?,updated=? WHERE id=? AND status != 'superseded'",
+                                       (effective, time.time(), row["id"]))
+                    row["status"] = effective
+            if row["status"] == "superseded" and not (include_superseded or is_published):
+                continue
             if source and row["source"] != source or status and row["status"] != status:
                 continue
-            entry = json.loads(row.pop("entry"))
             out.append({**row, "title": entry["title"], "kind": entry["kind"],
                         "commit": entry.get("commit"), "files": len(entry["files"]),
-                        "errors": entry.get("errors", [])})
+                        "errors": entry.get("errors", []), "active_release": release,
+                        "is_published": is_published})
         return out
 
     def _job(self, job_id):
@@ -145,14 +217,24 @@ class Programs:
         entry = json.loads(row["entry"])
         if path is None:
             return {"entry": entry, "base_commit": row["base_commit"],
-                    "status": row["status"], "note": row["note"]}
+                    "status": row["status"], "note": row["note"],
+                    "active_release": self._active_release(row["entry_id"], row["workflow"])}
         if path not in entry["files"]:
             raise ValueError("只能读取该转换任务已收录的源码文件")
-        rel = f"resources/upstream/{row['source']}/programs/src/{path}.txt"
+        digest = (entry.get("source_objects") or {}).get(path)
+        rel = (f"resources/upstream/{row['source']}/programs/objects/{digest}.txt" if digest else
+               f"resources/upstream/{row['source']}/programs/src/{path}.txt")
         data = self.ws.read_bytes(rel, row["base_commit"])
+        if data is None and digest:
+            # Legacy databases may predate the object store even if a fixture
+            # or hand-edited entry now carries the newer mapping.
+            data = self.ws.read_bytes(f"resources/upstream/{row['source']}/programs/src/{path}.txt",
+                                      row["base_commit"])
         if data is None:
             raise ValueError("源码快照不存在，请重新同步上游")
-        text = data.decode("utf-8")
+        text = data.decode("utf-8-sig")
+        if digest and hashlib.sha256(text.encode()).hexdigest() != digest:
+            raise ValueError("源码对象校验失败，请重新同步上游")
         end = min(len(text), offset + limit)
         return {"path": path, "offset": offset, "text": text[offset:end], "length": len(text),
                 "complete": end >= len(text), "next_offset": end if end < len(text) else None}
@@ -165,9 +247,11 @@ class Programs:
         return {"id": job_id, "status": status, "message": note, "change_id": change_id}
 
     def compile(self, job_id=None, limit=None, retry=False, root=None, base=None,
-                include_components=False, source=None):
+                include_components=False, source=None, auto_publish=_AUTO_PUBLISH_UNSET,
+                publish=None):
         if limit is not None and (type(limit) is not int or limit < 0):
             raise ValueError("limit 必须是不小于 0 的整数或 null")
+        resolved_publish = self._resolve_auto_publish(auto_publish, publish)
         with FileMutex(self.home / "locks" / "program-compiler.lock"):
             # Only this lock owner can be compiling. A prior process may have exited mid-job.
             self.store.execute("UPDATE program_jobs SET status='pending' WHERE status='compiling'")
@@ -185,6 +269,9 @@ class Programs:
             pins_file = bundled_dir() / "translations" / "pins.yaml"
             pins = (load_yaml(pins_file) or {}) if pins_file.is_file() else {}
             for row in rows:
+                job_entry = json.loads(self._job(row["id"])["entry"])
+                if job_entry.get("conversion_status") == "incomplete":
+                    continue
                 if row.get("change_status") in ("proposed", "waiting_user", "merged"):
                     continue
                 if row["status"] in ("pending", "waiting_agent", "budget") or (
@@ -215,7 +302,7 @@ class Programs:
                             recipe = known_component(entry, candidate)
                         if recipe is not None:
                             results.append(self.propose(row["id"], recipe, root=candidate, base=pinned,
-                                                       refs=self._resource_refs(entry)))
+                                                       refs=self._resource_refs(entry), auto_publish=resolved_publish))
                         elif self.llm is None:
                             from .convert.coverage import inspect_entry
                             inspection = inspect_entry(entry, candidate)
@@ -223,7 +310,7 @@ class Programs:
                             results.append(self._set(row["id"], "waiting_agent",
                                 "未完整转换；" + "；".join(gaps) + "；等待 agent 逐项实现"))
                         else:
-                            results.append(self._compile_one(row, entry, candidate, pinned))
+                            results.append(self._compile_one(row, entry, candidate, pinned, resolved_publish))
                     except Exception as error:
                         results.append(self._set(row["id"], "failed", f"{type(error).__name__}: {error}"))
                     if results[-1]["status"] == "budget":
@@ -310,10 +397,19 @@ class Programs:
     def _resource_refs(entry):
         return [f"upstream/{entry['source']}/{rel}" for rel in entry["resource_files"] if rel != "navigation.yaml"]
 
+    @staticmethod
+    def _source_file(entry, root, path):
+        folder = Path(root) / "resources" / "upstream" / entry["source"] / "programs"
+        digest = (entry.get("source_objects") or {}).get(path)
+        candidate = folder / "objects" / f"{digest}.txt" if digest else folder / "src" / (path + ".txt")
+        text = candidate.read_text(encoding="utf-8")
+        if digest and hashlib.sha256(text.encode()).hexdigest() != digest:
+            raise ValueError(f"源码对象内容与地址不匹配：{path}")
+        return text
+
     def _context(self, entry, root):
         folder = root / "resources" / "upstream" / entry["source"]
-        sources = {rel: (folder / "programs" / "src" / (rel + ".txt")).read_text(encoding="utf-8")
-                   for rel in entry["files"]}
+        sources = {rel: self._source_file(entry, root, rel) for rel in entry["files"]}
         refs = [f"upstream/{entry['source']}/{rel}" for rel in entry["resource_files"] if rel != "navigation.yaml"]
         resources = {rel: load_yaml(root / "resources" / rel) for rel in refs}
         navigation = folder / "navigation.yaml"
@@ -322,7 +418,7 @@ class Programs:
                 "contract": {"condition_keys": sorted(CONDITION_KEYS), "action_keys": sorted(ACTION_KEYS),
                              "sensitive": list(SENSITIVE)}}, refs
 
-    def _compile_one(self, row, entry, root, base):
+    def _compile_one(self, row, entry, root, base, auto_publish=False):
         if entry.get("errors") or entry.get("missing_funcs"):
             return self._set(row["id"], "blocked", "源程序解析或依赖不完整：" + str(
                 entry.get("errors") or entry.get("missing_funcs")))
@@ -331,7 +427,7 @@ class Programs:
         settings = (self.cfg.get("upstream") or {}).get("translate") or {}
         maximum = int(settings.get("max_prompt_chars", 180000))
         if len(text) > maximum:
-            return self._compile_agent(row, entry, context, refs, root, base, maximum, settings)
+            return self._compile_agent(row, entry, context, refs, root, base, maximum, settings, auto_publish)
         self._set(row["id"], "compiling", "正在转换完整源程序")
         try:
             reply = self.llm.chat([{"role": "system", "content": PROMPT}, {"role": "user", "content": text}],
@@ -343,9 +439,10 @@ class Programs:
             return self._set(row["id"], "failed", str(error))
         if data.get("complete") is not True or data.get("unsupported"):
             return self._set(row["id"], "blocked", "转换未覆盖完整逻辑：" + str(data.get("unsupported") or data.get("notes") or "未声明完整"))
-        return self.propose(row["id"], data, root=root, base=base, refs=refs)
+        return self.propose(row["id"], data, root=root, base=base, refs=refs,
+                            auto_publish=auto_publish)
 
-    def _compile_agent(self, row, entry, context, refs, root, base, maximum, settings):
+    def _compile_agent(self, row, entry, context, refs, root, base, maximum, settings, auto_publish=False):
         """A bounded retrieval agent, rather than concatenating megabytes of shared imports."""
         required = entry.get("entry_files") or [entry.get("entrypoint") or entry["files"][0]]
         seed = {}
@@ -404,7 +501,8 @@ class Programs:
                     messages.append({"role": "user", "content": json.dumps({"error": "任务本身仍有源码未完整读取", "unread": unread}, ensure_ascii=False)})
                     continue
                 transcript.write_text(json.dumps(messages, ensure_ascii=False, indent=2), encoding="utf-8")
-                return self.propose(row["id"], data, root=root, base=base, refs=refs)
+                return self.propose(row["id"], data, root=root, base=base, refs=refs,
+                                        auto_publish=auto_publish)
             requests = data.get("requests")
             if not isinstance(requests, list) or not 1 <= len(requests) <= 8:
                 return self._set(row["id"], "blocked", "agent 读取请求必须是 1–8 项的列表")
@@ -439,11 +537,49 @@ class Programs:
         transcript.write_text(json.dumps(messages, ensure_ascii=False, indent=2), encoding="utf-8")
         return self._set(row["id"], "blocked", f"已达到 {steps} 步转换上限，完整读取记录保存在 {transcript}；等待外部 agent 续作")
 
-    def propose(self, job_id, data, *, root=None, base=None, refs=None, replace_pending=False):
-        """External agents use the same validation/approval path as the built-in compiler."""
+    def _configured_auto_publish(self) -> bool:
+        """Return the upstream publishing policy, defaulting to enabled."""
+        upstream = self.cfg.get("upstream") or {}
+        value = upstream.get("auto_publish", True)
+        if value is None:
+            return True
+        if type(value) is not bool:
+            raise ValueError("upstream.auto_publish 必须是 true 或 false")
+        return value
+
+    def _resolve_auto_publish(self, auto_publish, publish) -> bool:
+        """Resolve the compatibility flags used by manual and sync callers."""
+        if publish is not None:
+            if (auto_publish is not _AUTO_PUBLISH_UNSET and auto_publish is not None
+                    and auto_publish != publish):
+                raise ValueError("auto_publish 与 publish 不能互相冲突")
+            auto_publish = publish
+        if auto_publish is _AUTO_PUBLISH_UNSET:
+            # Direct calls historically created a waiting_user change.  Keep
+            # that behavior for external agents that do not opt in.
+            return False
+        if auto_publish is None:
+            return self._configured_auto_publish()
+        if type(auto_publish) is not bool:
+            raise ValueError("auto_publish 必须是 true、false 或 null")
+        return auto_publish
+
+    def propose(self, job_id, data, *, root=None, base=None, refs=None, replace_pending=False,
+                auto_publish=_AUTO_PUBLISH_UNSET, publish=None):
+        """Validate a translation and optionally publish it without device access.
+
+        Omitting ``auto_publish`` preserves the historical manual approval
+        flow.  ``auto_publish=None`` reads ``upstream.auto_publish`` and is the
+        mode used by the automatic compile path.  ``publish`` is a compatible
+        alias for callers that use that name.
+        """
+        auto_publish = self._resolve_auto_publish(auto_publish, publish)
         row = self._job(job_id)
         if row["status"] == "superseded":
             raise ValueError("源程序已更新，不能提交旧版本转换结果")
+        entry = json.loads(row["entry"])
+        if entry.get("conversion_status") == "incomplete":
+            return self._set(job_id, "blocked", "上游资源转换不完整，补齐缺失文件后再生成")
         supersede = None
         if row.get("change_id"):
             changes = self.store.query("SELECT status FROM changes WHERE id=?", (row["change_id"],))
@@ -452,7 +588,6 @@ class Programs:
                     return {"id": job_id, "status": changes[0]["status"], "change_id": row["change_id"],
                             "message": "已有同一源码版本的转换候选，不重复提交"}
                 supersede = row["change_id"]
-        entry = json.loads(row["entry"])
         def blocked(note):
             if supersede is not None:
                 return {"id": job_id, "status": "blocked", "change_id": supersede,
@@ -466,7 +601,17 @@ class Programs:
                     root = self.ws.checkout_tmp(row["base_commit"], Path(temporary) / "ws")
                     _, refs = self._context(entry, root)
                     return self.propose(job_id, data, root=root, base=row["base_commit"], refs=refs,
-                                        replace_pending=replace_pending)
+                                        replace_pending=replace_pending, auto_publish=auto_publish)
+        if Path(root).resolve() == Path(self.ws.path).resolve():
+            # Resource freezing writes content-addressed snapshots. Keep that
+            # work isolated even for callers that passed the live workspace.
+            pinned = base or row["base_commit"]
+            with FileMutex(self.home / "locks" / "program-compiler.lock"):
+                with tempfile.TemporaryDirectory(prefix="oaf-program-proposal") as temporary:
+                    isolated = self.ws.checkout_tmp(pinned, Path(temporary) / "ws")
+                    _, isolated_refs = self._context(entry, isolated)
+                    return self.propose(job_id, data, root=isolated, base=pinned, refs=isolated_refs,
+                                        replace_pending=replace_pending, auto_publish=auto_publish)
         if data.get("complete") is not True or data.get("unsupported"):
             return blocked("转换结果不完整，未创建可运行工作流")
         raw = data.get("workflow")
@@ -488,9 +633,15 @@ class Programs:
         # Source metadata is owned by the compiler, not the model.
         raw.update(format=1, name=entry["workflow"], title=entry["title"] + "（统一转换）")
         raw["source"] = {"origin": entry["source"], "entry_id": entry["id"],
-                         "fingerprint": entry["fingerprint"], "commit": entry.get("commit"),
+                          "fingerprint": entry["fingerprint"], "commit": entry.get("commit"),
+                          "source_objects": entry.get("source_objects", {}),
+                          "source_files": entry.get("files", []),
+                          "entry_files": entry.get("entry_files", []),
+                          "resource_files": entry.get("resource_files", []),
                          "license": "GPL-3.0" if entry["source"] == "oas" else "MIT",
-                         "translated_by": "agent", "verification": "unverified"}
+                         "translated_by": "agent",
+                         "verification": "structural" if auto_publish else "unverified",
+                         "converter_version": __import__("onmyoji_agentflow.sync", fromlist=["CONVERTER_VERSION"]).CONVERTER_VERSION}
         if entry.get("scope_description"):
             raw["source"]["scope"] = entry["scope_description"]
         raw.setdefault("limits", {})
@@ -505,6 +656,11 @@ class Programs:
         problem = problem or _guard_problem(raw)
         if problem:
             return blocked(problem)
+        from .releases import freeze_resources
+        try:
+            release_files = freeze_resources(raw, root)
+        except (WorkflowError, OSError, ValueError) as error:
+            return blocked("无法冻结本次工作流依赖的识别资源：" + str(error))
         workflow = load_workflow(raw, [Path(root) / "resources"])
         for state in workflow.states:
             if (any(set(action) & (INPUT_ACTION_KEYS | {"scan_tasks", "navigate"})
@@ -532,7 +688,8 @@ class Programs:
         note = f"统一转换 {entry['id']} @{entry.get('commit', '')[:12]}：{data.get('notes', '')}"
         with self.sup.git_lock:
             branch, commit = self.ws.propose(entry["workflow"], "workflow",
-                {f"workflows/{entry['workflow']}.yaml": dump_yaml(raw)}, note[:180], base=base, prefix="compile")
+                {f"workflows/{entry['workflow']}.yaml": dump_yaml(raw), **release_files},
+                note[:180], base=base, prefix="compile")
         cid = self.store.execute("""INSERT INTO changes(created,workflow,kind,branch,commit_id,status,note)
             VALUES (?,?,?,?,?,?,?)""", (time.time(), entry["workflow"], "workflow", branch, commit, "proposed", note)).lastrowid
         ok, report = self.sup.validate_branch(before, branch, None, "workflow", name=entry["workflow"])
@@ -550,20 +707,36 @@ class Programs:
                 self.store.execute("UPDATE changes SET status='superseded' WHERE id=?", (cid,))
                 return {"id": job_id, "status": "superseded", "change_id": cid,
                         "message": "原候选状态并发变化，新草稿不再激活；请重新检查"}
+        if ok and auto_publish:
+            merged = self.sup.merge_change(cid)
+            return self._set(job_id, "runnable", f"格式/安全/静态回放检查通过，已自动发布（提交 {merged[:8]}）",
+                              cid)
         return self._set(job_id, status, "格式/回放检查后等待用户审核；未运行游戏" if ok else
                          "验证未通过：" + str(report.get("error") or report.get("failed_step")), cid)
 
 
-def assert_current(workflow, root: Path):
-    """Never keep running an old translation after its owning source has changed."""
+def assert_current(workflow, root: Path, *, allow_stale: bool = False):
+    """Check the source fingerprint and optionally permit a previous release.
+
+    Direct one-off runs stay strict. Plans can request the fallback mode so a
+    failed upstream conversion does not disable the last runnable workflow.
+    A later successful sync replaces the workflow and its source fingerprint.
+    """
     source = workflow.raw.get("source") or {}
     if not isinstance(source, dict) or not source.get("entry_id"):
-        return
+        return True
     origin = source.get("origin")
     if origin not in ("assttyys", "oas"):
         raise WorkflowError("转换工作流的上游标识无效")
+    if not source.get("entry_id") or not source.get("fingerprint"):
+        raise WorkflowError("转换工作流缺少上游任务或源码指纹")
     path = Path(root) / "resources" / "upstream" / origin / "programs" / "index.yaml"
     entries = (load_yaml(path) or {}).get("entries", []) if path.is_file() else []
-    current = next((entry for entry in entries if entry["id"] == source["entry_id"]), None)
+    current = next((entry for entry in entries if entry.get("id") == source["entry_id"]
+                    and entry.get("fingerprint") == source.get("fingerprint")
+                    and entry.get("workflow") == workflow.name), None)
     if current is None or current["fingerprint"] != source.get("fingerprint"):
+        if allow_stale:
+            return False
         raise WorkflowError("上游脚本已变化或移除，旧转换暂停；请处理新的转换候选")
+    return True

@@ -65,7 +65,8 @@ DEFAULT_CONFIG = {
         },
         "fetch_timeout_s": 900,
         "auto_merge_data": True,        # raw upstream data that no workflow uses yet merges without asking
-        "schedule": {"enabled": False, "interval_hours": 24},   # used by `oaf web` and `oaf sync --loop`
+        "auto_publish": True,            # publish structurally valid upstream workflow/recognition changes
+        "schedule": {"enabled": True, "interval_hours": 24},   # used by `oaf web` and `oaf sync --loop`
         # assttyys schemes the LLM should translate into new workflows (scheme names from schemes.yaml)
         # max_per_sync: schemes translated per sync; null (the default) means no limit
         "translate": {"schemes": [], "all_scripts": True, "max_per_sync": None, "max_prompt_chars": 180000,
@@ -129,22 +130,26 @@ class Config:
                 self._migrate()
 
     def _migrate(self):
-        """Drop the limits v0.1.0 wrote by default, but only when they were never edited."""
+        """Migrate untouched legacy defaults while preserving custom settings."""
+        changed = False
         llm = self.data.get("llm") or {}
         budget = llm.get("budget")
-        if not isinstance(budget, dict) or budget != V010_DEFAULT_BUDGET:
-            return
-        for k in budget:
-            budget[k] = None
-        self.migrated.append("llm.budget")
+        if isinstance(budget, dict) and budget == V010_DEFAULT_BUDGET:
+            for k in budget:
+                budget[k] = None
+            self.migrated.append("llm.budget")
+            changed = True
         tr = (self.data.get("upstream") or {}).get("translate")
         if isinstance(tr, dict) and tr.get("max_per_sync") == V010_DEFAULT_MAX_PER_SYNC:
             tr["max_per_sync"] = None
             self.migrated.append("upstream.translate.max_per_sync")
-        try:
-            self.save()
-        except OSError:
-            pass
+            changed = True
+        upstream = self.data.get("upstream") or {}
+        if changed:
+            try:
+                self.save()
+            except OSError:
+                pass
 
     def save(self):
         self.home.mkdir(parents=True, exist_ok=True)
@@ -257,6 +262,9 @@ def validate_setting(path: str, value) -> None:
         if parts[2] not in DEFAULT_CONFIG["llm"]["budget"]:
             raise ValueError(f"llm.budget 里没有 {parts[2]}")
         _check_limit(dotted, value)
+    elif dotted == "upstream.auto_publish":
+        if type(value) is not bool:
+            raise ValueError("upstream.auto_publish must be true/false")
     elif dotted == "upstream.translate.max_per_sync":
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
             raise ValueError("max_per_sync 要填不小于 0 的整数，或 null 表示不限")

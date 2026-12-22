@@ -13,12 +13,22 @@ ENTRY = "tasks/GotoMain/script_task.py"
 PINS = {
     ENTRY: "c890c3b5ca4e62ef8bc40d23fc52076f8e131ab17b563ccd77380f3c32b7cb11",
     "tasks/GameUi/game_ui.py": "c8427823b3c7cbb485c521743484c9b6887c024d37413f8e6a51d0027b1738f5",
-    "tasks/GameUi/navigator.py": "f850b90fbe4dccddbe16d34effa69a17dcae3ac17e783f35254bce04ec8a175a",
     "tasks/base_task.py": "6d8849bcfdb368a012b9e19e37d446ed3022dad39974ab6eb237c959c43b4c20",
     "module/config/config.py": "938cd30134f8113f63fba7bd68f419b666ccce188789e09be6ea36b6efc46978",
-    "module/config/config_model.py": "b7554ef255a7005a1a605edbfd22cfc691f5c01d166f4750b411bc724eb72324",
     "tasks/Component/Costume/costume_base.py": "4467807636bec23d24994091a3f39497e88aa3a66d5d197f94471d1d70021865",
 }
+
+# GotoMain's navigation graph is extracted from the GameUi page registry. The
+# recent source adds one global unknown-page closer, which the graph converter
+# already lowers as an ordinary image action. Keep the complete file pins so
+# unrelated edits still fail closed, while accepting the reviewed additive
+# closer. ConfigModel is deliberately absent from PINS because it serializes
+# configuration fields for the OAS UI and is not in this conversion path.
+BASELINE_NAVIGATOR_PIN = "f850b90fbe4dccddbe16d34effa69a17dcae3ac17e783f35254bce04ec8a175a"
+RECENT_NAVIGATOR_PIN = "ac1c319194460a248ab384ea61ec4419cf05357aecb13ee4a0db6819abfeee08"
+NAVIGATOR_PINS = frozenset({BASELINE_NAVIGATOR_PIN, RECENT_NAVIGATOR_PIN})
+NAVIGATOR = "tasks/GameUi/navigator.py"
+GRAY_BACK_RESOURCE = ("GlobalGame", "I_UI_BACK_GRAY")
 
 
 def compile_goto_main_candidate(source_root, resource_dir, *, calibrations=None, courtyard_costume=0,
@@ -28,10 +38,28 @@ def compile_goto_main_candidate(source_root, resource_dir, *, calibrations=None,
     if type(oas_source_login_red_close) is not bool:
         raise ValueError("oas_source_login_red_close must be a strict bool")
     source_root, resource_dir = Path(source_root), Path(resource_dir)
+    navigator_path = source_root / NAVIGATOR
+    try:
+        navigator_hash = hashlib.sha256(navigator_path.read_text(encoding="utf-8-sig").encode("utf-8")).hexdigest()
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"GotoMain source unavailable: {NAVIGATOR}") from error
+    if navigator_hash not in NAVIGATOR_PINS:
+        raise ValueError(f"GotoMain source fingerprint mismatch: {NAVIGATOR}")
     for path, expected in PINS.items():
         content = (source_root / path).read_text(encoding="utf-8-sig")
         if hashlib.sha256(content.encode("utf-8")).hexdigest() != expected:
             raise ValueError(f"GotoMain source fingerprint mismatch: {path}")
+
+    # The recent accepted navigator adds I_UI_BACK_GRAY to this source list.
+    # Do not silently drop that source behavior if its converted template is
+    # unavailable. The normal workflow loader below also validates the image.
+    if navigator_hash == RECENT_NAVIGATOR_PIN:
+        resource_file = resource_dir / (GRAY_BACK_RESOURCE[0] + ".yaml")
+        if not resource_file.is_file():
+            raise ValueError("GotoMain source requires missing converted resource: GlobalGame::I_UI_BACK_GRAY")
+        from ..workflow.schema import load_resource_file
+        if GRAY_BACK_RESOURCE[1] not in load_resource_file(resource_file):
+            raise ValueError("GotoMain source requires missing converted resource: GlobalGame::I_UI_BACK_GRAY")
 
     # GameUi uses BaseTask's unchanged Config facade. A missing top-level
     # GeneralBattle field is None, which takes the fresh default-config arm.
@@ -52,6 +80,8 @@ def compile_goto_main_candidate(source_root, resource_dir, *, calibrations=None,
         "blocking": True,
     }]
     raw["oas_goto_main_contract"] = {"source": ENTRY, "source_pins": PINS,
+        "navigator_source_pin": navigator_hash,
+        "accepted_navigator_source_pins": sorted(NAVIGATOR_PINS),
         "original_task_complete": False, "source_obligations": obligations,
         "recognition_repairs": packet["recognition_repairs"]}
     bind_courtyard_costume(source_root, resource_dir, raw, courtyard_costume)

@@ -23,7 +23,7 @@ ABYSS_PINS = {
 
 CM_ENTRY = "tasks/CollectiveMissions/script_task.py"
 CM_PINS = {
-    CM_ENTRY: "73a2ee5740cab07082f999ed0b1f37a13deba04c4fdcafa2f9b372f0aaf9c860",
+    CM_ENTRY: "3756d19aa9036ebf925524d59181a6e16dd1ba681532699e593efbcef9c38077",
     "tasks/CollectiveMissions/config.py": "08305ff95fb3cf92f11330c38111c147206c40f6ad8de204ffd319ba53def702",
     "tasks/CollectiveMissions/assets.py": "8160b98a6025331d97f8d1c5657d780bbc8a272fe4fc4be740467ac62d831e88",
 }
@@ -41,8 +41,8 @@ RESTART_PINS = {
     RESTART_ENTRY: "6fc4837173e82fd0a09c9f0a51aa14bee88731375263660b9a6ea81b050bf71c",
     "tasks/Restart/config.py": "bc92434709551f962391d14d29266975c4ef695aad4190e7cb7462cce7fdbc44",
     "tasks/Restart/config_scheduler.py": "4d8e8f6af0c0dcee7126a4523e030da23876b3948579a8d4c5fa3b00ea007555",
-    "tasks/Restart/login.py": "6b3c533e7e18af586c415bfad758316c5860d9cddb4b9f0d5b009629e27e4513",
-    "tasks/Restart/assets.py": "e0f9345c7c4ff075d970dcf3916332801ff0ee07d222738de865363d302922ff",
+    "tasks/Restart/login.py": "758c1009ea2689adc6ae8f125d1feb0ec7ddbe2a7a0617650595dbd559f22d36",
+    "tasks/Restart/assets.py": "405addb87650cbfabca0e8b8aaba8fa080dc33adc5682dc926273ae929119233",
 }
 
 

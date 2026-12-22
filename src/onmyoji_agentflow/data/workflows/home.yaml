@@ -21,6 +21,15 @@ limits:
   stuck_timeout_s: 120
   no_progress_timeout_s: 600
   max_repeat: 20
+inline_resources:
+  探索地图界面_实机兼容:
+    type: colors
+    points: [[36, 36, '#f7e3a5'], [117, 26, '#f7efb5'], [1164, 25, '#d6b289'], [1223, 23, '#d6ad86'], [1165, 157, '#c4ae89']]
+    desc: MuMu 12 1280x720 探索地图兼容标记，避开动态角色或引导覆盖的像素点
+  探索地图界面_实机兼容_暗色:
+    type: colors
+    points: [[36, 36, '#b8a97a'], [117, 26, '#bbb289'], [1164, 25, '#a18566'], [1223, 23, '#9f8263'], [1165, 157, '#938363']]
+    desc: MuMu 12 1280x720 暗色探索地图兼容标记，来自稳定实机截图
 states:
 - id: reward_popup
   desc: 「获得奖励」弹窗，先关闭前景弹窗再导航
@@ -112,10 +121,19 @@ states:
   desc: 已在庭院，结束
   when:
     all:
-    - text: 式神录
-      region: [1080, 640, 110, 55]
-    - text: 阴阳寮
-      region: [515, 640, 120, 55]
+    - any:
+      - all:
+        - text: 式神录
+          region: [1080, 640, 110, 55]
+        - text: 阴阳寮
+          region: [515, 640, 120, 55]
+      # MuMu 12's 1280x720 courtyard OCR misses the small bottom toolbar labels.
+      # The Explore and Summon lanterns are separated and occupy courtyard-only ROIs.
+      - all:
+        - text: 探索
+          region: [620, 90, 120, 110]
+        - text: 召唤
+          region: [1040, 150, 130, 100]
     - not:
         any:
         - text: 每日一签
@@ -319,9 +337,13 @@ states:
   - wait: 1000
   max_repeat: 3600
 - id: explore_chapter
-  desc: 在探索章节地图里，点左上返回并确认退出
+  desc: 在探索章节地图或探索大地图里，点左上返回并确认退出
   when:
-    colors: [[29, 672, '#615a77'], [54, 60, '#dec38c'], [124, 26, '#f7eeb5'], [1163, 22, '#d7b288'], [1223, 21, '#d4ae84']]
+    any:
+    - colors: [[29, 672, '#615a77'], [54, 60, '#dec38c'], [124, 26, '#f7eeb5'], [1163, 22, '#d7b288'], [1223, 21, '#d4ae84']]
+    - res: 探索地图界面
+    - res: 探索地图界面_实机兼容
+    - res: 探索地图界面_实机兼容_暗色
   do:
   - click: [32, 20, 69, 51]
     delay: 1000

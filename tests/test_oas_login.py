@@ -31,7 +31,12 @@ def fixed_assets(tmp_path_factory):
         pytest.skip("optional fixed OAS source checkout unavailable")
     resources = tmp_path_factory.mktemp("harvest") / "resources"
     folder = resources / "upstream/oas"
-    for task in ("Restart", "GlobalGame", "GameUi", "Component_GeneralBuff", "Component_GeneralInvite"):
+    # The native login compiler references SwitchAccount identity markers
+    # when deciding whether the in-game user center is open. Keep that
+    # transitive resource task in the harvest fixture, matching convert()
+    # dependency preparation for the same converter.
+    for task in ("Restart", "GlobalGame", "GameUi", "Component_GeneralBuff", "Component_GeneralInvite",
+                 "Component_SwitchAccount"):
         convert_task(upstream / "tasks" / task.replace("Component_", "Component/", 1), folder, task)
     return upstream, resources
 
@@ -246,10 +251,10 @@ def test_mail_opens_marks_read_and_requires_bulk_claim_confirmation(harvest, scr
               modal, screen("I_LOGIN_RED_CLOSE"), screen()]
     result, inputs = run(harvest, frames, use_inputs=True, params={"enable_courtyard_affairs": False},
                          text_reader=fake_text_reader)
-    assert result.status == "success" and result.business_result == "unknown"
+    assert result.status == "success" and result.business_result == "unknown", result.summary()
     assert len(inputs) == 5
     assert [name for name in visited(result) if not name.endswith("_wait")] == [
-        "visit_mail", "open_mail_icon", "mail_opened", "mail_mark", "mail_claim_all", "mail_confirm",
+        "illustration_gone", "visit_mail", "open_mail_icon", "mail_opened", "mail_mark", "mail_claim_all", "mail_confirm",
         "mail_close_input", "mail_closed", "idle_complete", "returned"]
 
 

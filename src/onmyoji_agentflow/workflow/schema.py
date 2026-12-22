@@ -556,6 +556,8 @@ def validate_condition(c, resources: dict, variables: set, where: str):
                 re.compile(c["pattern"])
             except re.error as e:
                 raise WorkflowError(f"{where}: pattern 不是合法的正则：{e}") from e
+        if c.get("pick", "first") not in ("first", "last", "top", "bottom"):
+            raise WorkflowError(f"{where}: pick 只能是 first / last / top / bottom")
         if "region" in c and not (isinstance(c["region"], list) and len(c["region"]) == 4):
             raise WorkflowError(f"{where}: region 是 [x, y, w, h]")
         if c.get("var"):

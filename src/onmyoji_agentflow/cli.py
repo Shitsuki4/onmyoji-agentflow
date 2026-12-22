@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .launcher import maybe_use_project_runtime
 from .log import setup_logging
 
 
@@ -82,10 +83,13 @@ def _parse_params(items):
 
 def cmd_list(args):
     app = _app(args)
+    from .activity import activity_status
     for name in app.workflows():
         wf = app.supervisor.load(name)
         params = ", ".join(f"{k}={v}" for k, v in wf.param_defaults().items())
-        print(f"{name:14s} {wf.title}  ({params})")
+        status = activity_status(wf.raw)
+        suffix = f"  【不可运行：{status['reason']}】" if not status.get("available", True) else ""
+        print(f"{name:14s} {wf.title}  ({params}){suffix}")
         if wf.requires:
             print(f"{'':14s} 前置条件：{'、'.join(wf.requires)}")
     return 0
@@ -148,23 +152,79 @@ def cmd_diagnose(args):
     import numpy as np
 
     from .workflow.engine import Runner
-    app = _app(args)
-    wf = app.supervisor.load(args.workflow)
-    if args.image:
-        img = cv2.imdecode(np.fromfile(args.image, np.uint8), cv2.IMREAD_COLOR)
-    else:
-        img = app.controller(args.instance, observe=True).screenshot()
+    report = {
+        "workflow": args.workflow, "image_size": None, "params": {},
+        "first_match": None, "states": [],
+    }
+    json_output = getattr(args, "json", False)
+
     class _O:
         observe = True
 
         def sleep(self, s):
             pass
-    for row in Runner(wf, _O()).diagnose_frame(img):
-        mark = "✓" if row["match"] else " "
-        extra = f" score={row['score']}" if "score" in row else ""
-        extra += f" error={row['error']}" if "error" in row else ""
-        print(f"[{mark}] {row['id']}{extra}")
-    return 0
+
+    try:
+        items = getattr(args, "param", None) or []
+        for item in items:
+            name, separator, _ = item.partition("=")
+            if not separator or not name.strip():
+                raise ValueError(f"诊断参数应为 名称=值：{item}")
+        app = _app(args)
+        wf = app.supervisor.load(args.workflow)
+        runner = Runner(wf, _O(), params=_parse_params(items))
+        report["workflow"] = wf.name
+        report["params"] = dict(runner.params)
+        if args.image:
+            try:
+                data = np.fromfile(args.image, np.uint8)
+            except OSError as error:
+                raise ValueError(f"无法读取图片：{args.image}（{error.strerror or str(error)}）") from error
+            try:
+                img = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+            except cv2.error as error:
+                raise ValueError(f"无法解码图片：{args.image}") from error
+        else:
+            img = app.controller(args.instance, observe=True).screenshot()
+        if img is None or not isinstance(img, np.ndarray) or img.size == 0 or img.ndim != 3:
+            raise ValueError(f"无法读取有效图片：{args.image or '设备截图'}")
+        report["image_size"] = [int(img.shape[1]), int(img.shape[0])]
+        rows = runner.diagnose_frame(img)
+        report["states"] = rows
+        # Selection and action evidence belong to the engine. Keep its order
+        # and fields without replaying actions or deriving click coordinates.
+        report["first_match"] = next((row["id"] for row in rows if row.get("selected")), None)
+        has_errors = any(
+            row.get("error") is not None
+            or any(action.get("error") is not None for action in row.get("action_preview", []))
+            for row in rows
+        )
+        exit_code = 2 if has_errors else 0 if any(row["match"] for row in rows) else 1
+    except Exception as error:  # noqa: BLE001 - recognition backends can raise native/runtime errors
+        report["error"] = str(error) or type(error).__name__
+        exit_code = 2
+
+    if json_output:
+        print(json.dumps(report, ensure_ascii=False, indent=2, default=str))
+    else:
+        for row in report["states"]:
+            mark = "✓" if row["match"] else " "
+            extra = f" score={row['score']}" if "score" in row else ""
+            extra += f" error={row['error']}" if "error" in row else ""
+            for field in ("selected", "shadowed", "eligible", "found", "found_box",
+                          "click_targets", "action_preview"):
+                if field in row:
+                    extra += f" {field}=" + json.dumps(row[field], ensure_ascii=False, default=str)
+            print(f"[{mark}] {row['id']}{extra}")
+        if any("selected" in row for row in report["states"]):
+            print(f"first_match={report['first_match']}")
+        if "error" in report:
+            print(f"错误：{report['error']}", file=sys.stderr)
+        elif exit_code == 2:
+            print("诊断发生识别错误或动作预览错误，结果不完整", file=sys.stderr)
+        elif exit_code == 1:
+            print("没有匹配到任何工作流状态", file=sys.stderr)
+    return exit_code
 
 
 def cmd_screenshot(args):
@@ -458,7 +518,10 @@ def cmd_web(args):
     app = _app(args)
     host = args.host or app.cfg["web"]["host"]
     port = args.port or app.cfg["web"]["port"]
-    serve(app, host, port)
+    try:
+        serve(app, host, port)
+    except OSError as error:
+        raise ValueError(f"网页面板无法监听 {host}:{port}，请检查地址和端口是否被占用：{error}") from error
     return 0
 
 
@@ -634,7 +697,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("diagnose", help="看当前画面（或一张截图）匹配哪些状态")
     s.add_argument("workflow")
     s.add_argument("-i", "--instance", default=None)
-    s.add_argument("--image")
+    s.add_argument("--image", help="读取本地截图，不操作设备")
+    s.add_argument("--json", action="store_true", help="输出 JSON 诊断结果")
+    s.add_argument("-p", "--param", action="append", metavar="NAME=VALUE",
+                   help="工作流参数，可重复使用，如 --param max_runs=5")
     s.set_defaults(func=cmd_diagnose)
     s = sub.add_parser("screenshot", help="保存一张截图")
     s.add_argument("output")
@@ -753,6 +819,8 @@ def _utf8_console() -> None:
 
 
 def main(argv=None) -> int:
+    if (runtime_exit := maybe_use_project_runtime(argv)) is not None:
+        return runtime_exit
     _utf8_console()
     if argv is None:
         # the real `oaf` command: text native dlls print (MuMu's ipc dll) goes to stderr,

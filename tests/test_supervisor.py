@@ -482,6 +482,24 @@ def test_untouched_v010_limits_are_removed_but_user_limits_kept(tmp_path):
     assert Config(home)["llm"]["budget"]["monthly_tokens"] == 10_000_000
 
 
+def test_disabled_schedule_is_preserved_across_config_loads(tmp_path):
+    from onmyoji_agentflow.config import Config
+    from onmyoji_agentflow.yamlio import dump_yaml
+    home = tmp_path / "legacy"
+    home.mkdir()
+    (home / "config.yaml").write_text(dump_yaml({"upstream": {"schedule": {
+        "enabled": False, "interval_hours": 24,
+    }}}), encoding="utf-8")
+    cfg = Config(home)
+    assert cfg["upstream"]["schedule"] == {"enabled": False, "interval_hours": 24}
+    cfg.save()
+    assert Config(home)["upstream"]["schedule"] == {"enabled": False, "interval_hours": 24}
+    cfg = Config(home)
+    cfg["upstream"]["schedule"]["interval_hours"] = 6
+    cfg.save()
+    assert Config(home)["upstream"]["schedule"] == {"enabled": False, "interval_hours": 6}
+
+
 def test_prerequisite_goes_to_user_without_repair(tmp_path):
     from helpers import blank
     import yaml as _y
@@ -565,6 +583,109 @@ def test_workspace_from_before_the_known_list_gets_only_missing_workflows(tmp_pa
     (src / "workflows" / "daily_rewards.yaml").write_text("name: daily_rewards\n", encoding="utf-8")
     assert ws.add_new_bundled(src) == ["daily_rewards.yaml"]
     assert ws.git("status", "--porcelain") == ""
+
+
+def test_legacy_courtyard_navigation_migration_puts_click_target_last(tmp_path):
+    from onmyoji_agentflow.supervisor.versioning import Workspace
+    from onmyoji_agentflow.workflow.schema import load_workflow
+
+    source = tmp_path / "bundled"
+    (source / "workflows").mkdir(parents=True)
+    (source / "workflows" / "delegation.yaml").write_text(
+        "format: 1\nname: delegation\nstates:\n"
+        "- id: courtyard\n  when: {all: [\n"
+        "    {text: 探索, region: [560, 110, 200, 180]},\n"
+        "    {text: 式神录, region: [1080, 640, 110, 55]},\n"
+        "    {text: 阴阳寮, region: [515, 640, 120, 55]}]}\n",
+        encoding="utf-8")
+    ws = Workspace(tmp_path / "ws")
+    ws.init(source)
+    assert ws.migrate_safety_defaults(source) == ["workflows/delegation.yaml"]
+    wf = load_workflow(ws.path / "workflows/delegation.yaml")
+    assert wf.states[0]["when"]["all"][-1]["text"] == "探索"
+
+
+def test_exploration_map_compat_migration_adds_dark_resource_without_replacing_workflow(tmp_path):
+    from onmyoji_agentflow.supervisor.versioning import Workspace
+    from onmyoji_agentflow.yamlio import dump_yaml, load_yaml
+
+    source = tmp_path / "bundled"
+    (source / "workflows").mkdir(parents=True)
+    original = {
+        "format": 1,
+        "name": "exploration",
+        "inline_resources": {"user_marker": {"type": "colors", "points": [[1, 1, "#010203"]]}},
+        "states": [{"id": "map", "when": {"all": [
+            {"res": "探索地图界面"}, {"expr": "keep_me == 1"}
+        ]}}],
+    }
+    (source / "workflows" / "exploration.yaml").write_text(dump_yaml(original), encoding="utf-8")
+    ws = Workspace(tmp_path / "ws")
+    ws.init(source)
+
+    changed = ws.migrate_safety_defaults(source)
+    assert changed == ["workflows/exploration.yaml"]
+    raw = load_yaml(ws.path / "workflows/exploration.yaml")
+    assert raw["inline_resources"]["user_marker"]["points"] == [[1, 1, "#010203"]]
+    assert raw["inline_resources"]["探索地图界面_实机兼容_暗色"]["type"] == "colors"
+    condition = raw["states"][0]["when"]["all"]
+    assert condition[0] == {"any": [
+        {"res": "探索地图界面"},
+        {"res": "探索地图界面_实机兼容"},
+        {"res": "探索地图界面_实机兼容_暗色"},
+    ]}
+    assert condition[1] == {"expr": "keep_me == 1"}
+    assert ws.migrate_safety_defaults(source) == []
+
+
+def test_exploration_map_compat_migration_preserves_legacy_home_color_fallback(tmp_path):
+    from onmyoji_agentflow.supervisor.versioning import Workspace
+    from onmyoji_agentflow.yamlio import dump_yaml, load_yaml
+
+    source = tmp_path / "bundled"
+    (source / "workflows").mkdir(parents=True)
+    legacy = {
+        "format": 1,
+        "name": "home",
+        "states": [{"id": "explore_chapter", "when": {"colors": [
+            [29, 672, "#615a77"], [54, 60, "#dec38c"], [124, 26, "#f7eeb5"],
+            [1163, 22, "#d7b288"], [1223, 21, "#d4ae84"],
+        ]}}],
+    }
+    (source / "workflows" / "home.yaml").write_text(dump_yaml(legacy), encoding="utf-8")
+    ws = Workspace(tmp_path / "ws")
+    ws.init(source)
+
+    assert ws.migrate_safety_defaults(source) == ["workflows/home.yaml"]
+    raw = load_yaml(ws.path / "workflows/home.yaml")
+    when = raw["states"][0]["when"]
+    assert {item.get("res") for item in when["any"] if isinstance(item, dict) and "res" in item} == {
+        "探索地图界面", "探索地图界面_实机兼容", "探索地图界面_实机兼容_暗色"
+    }
+
+
+def test_combined_legacy_migrations_report_each_workflow_once(tmp_path):
+    from onmyoji_agentflow.supervisor.versioning import Workspace
+    from onmyoji_agentflow.yamlio import dump_yaml
+
+    source = tmp_path / "bundled"
+    (source / "workflows").mkdir(parents=True)
+    raw = {
+        "format": 1,
+        "name": "exploration",
+        "states": [{"id": "nav_courtyard_sakura", "when": {"all": [
+            {"text": "加成", "region": [345, 15, 80, 80]},
+            {"text": "召唤", "region": [1000, 145, 150, 130]},
+            {"text": "探索", "region": [590, 120, 170, 135]},
+        ]}}, {"id": "map", "when": {"res": "探索地图界面"}}],
+    }
+    (source / "workflows" / "exploration.yaml").write_text(dump_yaml(raw), encoding="utf-8")
+    ws = Workspace(tmp_path / "ws")
+    ws.init(source)
+
+    changed = ws.migrate_safety_defaults(source)
+    assert changed == ["workflows/exploration.yaml"]
+    assert ws.migrate_safety_defaults(source) == []
 
 
 def test_bundled_upgrade_does_not_commit_unrelated_staged_edits(tmp_path):

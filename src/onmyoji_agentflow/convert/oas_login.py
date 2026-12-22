@@ -16,12 +16,29 @@ LOGIN = "tasks/Restart/login.py"
 HARVEST_PINS = {
     ("tasks/GlobalGame/config_emergency.py", "FriendInvitation"): "32e0ac8d66f08fdedada0530155ede08c5b80779a16e4918e47b96b497c0e1f9",
     ("tasks/GlobalGame/config_emergency.py", "Emergency"): "770c972eeccbfa293dc7b9bdac9a39c78270589590f655587dc3991e03bcc6b0",
-    ('tasks/Restart/login.py', 'LoginHandler.harvest'): "187fbfc8f9182f080a4e090e588b594cdb1631e967ab42d03f396be1274debb8",
-    ('tasks/Restart/login.py', 'LoginHandler.harvest_mail'): "782c4d3f5880d133b54cf60fa269719bec8afa40da3bafe614e386446da22768",
+    ('tasks/Restart/login.py', 'LoginHandler.harvest'): (
+        "187fbfc8f9182f080a4e090e588b594cdb1631e967ab42d03f396be1274debb8",
+        "995bace7a1bffabd076afe8cb0a5be3709754de8c28d22544e1a784f320e6ebf"),
+    ('tasks/Restart/login.py', 'LoginHandler.harvest_mail'): (
+        "782c4d3f5880d133b54cf60fa269719bec8afa40da3bafe614e386446da22768",
+        "00a0611d96ec05d8c6c90bd593a9198d084c1a211163f94dddf099f048a1a4b1"),
     ('tasks/Restart/login.py', 'LoginHandler.harvest_courtyard_affairs'): "ad1f7186ea0756fe610b8f1a19fab7fb395c09e68ca795a21fd73164d0ab388a",
     ('tasks/Restart/config.py', 'HarvestConfig'): "395ee933040c311f900de18422046fcfe05b98f6e30e969b7d6d33dbab514f2a",
-    ('tasks/Restart/assets.py', 'RestartAssets'): "7e52faf23b2009e5a3343946f26c5adbf7a645f183d3c68e2c23ec58767e36f3",
-    ('tasks/GlobalGame/assets.py', 'GlobalGameAssets'): "2d1bec38e48768ce5d08a3bc8c64aa7d2e75bea78b9d8fb698a81d4b8cab7231",
+    ('tasks/Restart/assets.py', 'RestartAssets'): (
+        "7e52faf23b2009e5a3343946f26c5adbf7a645f183d3c68e2c23ec58767e36f3",
+        "856ac1c10e984ca3793e104b8642ae35d1b3ad292e0b1b31e4f8e5ef82b3e7da"),
+    ('tasks/GlobalGame/assets.py', 'GlobalGameAssets'): (
+        "2d1bec38e48768ce5d08a3bc8c64aa7d2e75bea78b9d8fb698a81d4b8cab7231",
+        "749b39809bf8de092701d52f37efb6f3d83f57c38edd6168bec3bac0962f54e6"),
+    ('tasks/GameUi/assets.py', 'GameUiAssets'): (
+        "f18d3324416fcb59ab86ad2e9320762fdeefef138be6bd256dd619da88fa433f",
+        "589de1820b169b5cda4dc8765a6afc362d1f37ab1ffb4c9b902a3a5f74700c5f"),
+    ('tasks/Component/GeneralInvite/assets.py', 'GeneralInviteAssets'): (
+        "441d5280e43a84a1f44a141e203cba058dea8e0b58b848735d61f99d5c479c33",
+        "cef5adc1f406d7ff0589e4a6f08f2f53dfd4de0f8acff62dda6e2db61149aae5"),
+    ('tasks/Component/SwitchAccount/assets.py', 'SwitchAccountAssets'): (
+        "6ad0ff1b5ed67f2524f2121fb1ac66e572da80ed37468f2185c320d488e12ebe",
+        "64ef631d6ed72132ff9a43c4414915572bccf78c84da6c9fee02533f44a76b44"),
     ('tasks/base_task.py', 'BaseTask._burst'): "7f16e876cd276719011a06166abce14ca0daa37848e5fd4f5532d8804a52d7e6",
     ('tasks/base_task.py', 'BaseTask.appear'): "f350504816e2e4b29b1004a63d67dd833066726c8a2f75f6e3a0c9e593108b52",
     ('tasks/base_task.py', 'BaseTask.click'): "a3aa167fab247793e5ac2795008d3be9bff1d3adfb853c0e5c96ca8f0e09d299",
@@ -49,11 +66,15 @@ COURTYARD_SOUL_DONATION = {"text": "", "pattern": r"提交\s*\d+\s*星御魂", "
 
 
 LOGIN_PINS = {
-    ("module/device/device.py", "Device"): "636829c8d9869a11eb736a84f2e5f67366e0e9dcb81d55f6015117647526f333",
+    ("module/device/device.py", "Device"): (
+        "636829c8d9869a11eb736a84f2e5f67366e0e9dcb81d55f6015117647526f333",
+        "498b10d77b1b1bcdb18f27d3e12475c7c832b9a8a7a35013f9fe470488607a87"),
     ("module/device/app_control.py", "AppControl.app_is_running"): "804ade027d902a612d0c7a3f80182d1d7e7f02f37759361cf7f6d75302b97338",
     ("tasks/Script/config_error.py", "Error"): "638cb0bb24585b97cb363223cf9a3a5748075106ae71efdb5ff2aedc7d600499",
 ('tasks/Restart/login.py', 'LoginHandler.__init__'): "7dc5d3383bacd930e95b08699863acabde39c09bee0205dfd4e07b6351df7822",
-    ('tasks/Restart/login.py', 'LoginHandler._app_handle_login'): "4f4b302bdd45dc1d9a82c587ff843949161f40170e5e6f672685f4b7a0d26742",
+    ('tasks/Restart/login.py', 'LoginHandler._app_handle_login'): (
+        "4f4b302bdd45dc1d9a82c587ff843949161f40170e5e6f672685f4b7a0d26742",
+        "7f4766332a45a1821867588c4c2283b136f6bead092797748f47d54a6d6ec61a"),
     ('tasks/Restart/login.py', 'LoginHandler.app_handle_login'): "513c60e22fadc9d111cd7fa71b8e5ed42fb5d5a5a373f20b71c635fdbfe061f8",
     ('tasks/Restart/login.py', 'LoginHandler.set_specific_usr'): "b36a206712929730e6baa87f9a449aee71fd5cecb4fa5fd06767f420a73d9ee4",
     ('tasks/Restart/config.py', 'LoginCharacterConfig'): "cee195fbfd920e6f29cf95926c1fc263d484552bc4d4476faa6a4ffb07e6f9ed",
@@ -69,9 +90,13 @@ LOGIN_PINS = {
     ('module/ocr/utils.py', '_merge_area'): "cc2d5c43db5455a58d4f4dab5d767b8761bdb9a53ea16c665a8c8a98353449f3",
     ('module/ocr/utils.py', 'merge_area'): "dcff3d0be628544948975db099cffd68dc17c0084b2346819a2bc7d325e53aae",
     ('tasks/GameUi/default_pages.py', 'handle_login_page'): "0851c8acdd999f41d3eb6207dd8e663dd269419eb0de16ca56a319b06781f0e4",
-    ('tasks/GameUi/assets.py', 'GameUiAssets'): "f18d3324416fcb59ab86ad2e9320762fdeefef138be6bd256dd619da88fa433f",
+    ('tasks/GameUi/assets.py', 'GameUiAssets'): (
+        "f18d3324416fcb59ab86ad2e9320762fdeefef138be6bd256dd619da88fa433f",
+        "589de1820b169b5cda4dc8765a6afc362d1f37ab1ffb4c9b902a3a5f74700c5f"),
     ('tasks/Component/GeneralBuff/assets.py', 'GeneralBuffAssets'): "53b30d44c5023f21c3374808cf3c81bb7e99285166e2bb1483f3e26b01a8ec65",
-    ('tasks/Component/GeneralInvite/assets.py', 'GeneralInviteAssets'): "441d5280e43a84a1f44a141e203cba058dea8e0b58b848735d61f99d5c479c33",
+    ('tasks/Component/GeneralInvite/assets.py', 'GeneralInviteAssets'): (
+        "441d5280e43a84a1f44a141e203cba058dea8e0b58b848735d61f99d5c479c33",
+        "cef5adc1f406d7ff0589e4a6f08f2f53dfd4de0f8acff62dda6e2db61149aae5"),
     ("module/device/device.py", "Device.stuck_record_add"): "8309f3fb4036ce55516979aba6bd27729f44c43f3923ab16f1b0cb9242c8dcd5",
     ("module/device/device.py", "Device.stuck_record_clear"): "46d740ef699eac268e1890fda1f321d4606cb56bda8b4867a542347505ea1b6e",
     ("module/device/device.py", "Device.stuck_record_check"): "66d4758ea51de11d98a9c1383ba418d3fdf1a7cb1596834326bdd3c0ddbb1e25",
@@ -102,7 +127,7 @@ class _LoginBuilder:
             "vars": {self.var(name): value for name, value in {
                 "phase": "harvest", "idle_since": -1, "since": 0, "courtyard_done": False,
                 "courtyard_claims": 0, "mail_intent": "", "returned": False,
-                "skip_default": False, "overflow_actions_before": 0,
+                "skip_default": False, "overflow_actions_before": 0, "illustration_dismissed": False,
             }.items()},
             "states": [],
             "loop_delay_ms": 0,
@@ -343,6 +368,9 @@ class _LoginBuilder:
                    afterwards=[self.goto("bind_phone")])
         self.click("reject_foster_invite", phase, (133, 137), "I_I_REJECT", 800, task="Component_GeneralInvite")
         self.click("dismiss_genie", phase, (138, 141), "I_LOGIN_LOGIN_ONMYOJI_GENIE", 0)
+        # Current OAS adds a simulator-engine update button at the login
+        # screen. Treat it as an ordinary visually verified control.
+        self.click("dismiss_simulator_update", phase, (141, 143), "I_UPDATE_BACKGROUND", 2000)
 
         chooser = self.image("I_LOGIN_SPECIFIC_SERVE")
         # BaseCor.filter('', exact=False) selects every eligible OCR box.
@@ -367,7 +395,7 @@ class _LoginBuilder:
             {"fail": "登录误入角色创建页，当前设置需要人工接管"},
         ], create_account)
         self.click("exit_server_settings", phase, (159, 164), "I_CHARACTARS", 1000, rect=[106, 535, 106, 535])
-        login_form = self.image("I_LOGIN_8")
+        login_form = self.image("I_LOGIN_16")
         early_server = self.image("I_EARLY_SERVER")
         self.click("stay_on_early_server", phase, (170, 174), "I_EARLY_SERVER_CANCEL", 0,
                    context=[login_form, early_server])
@@ -512,6 +540,11 @@ class _LoginBuilder:
         self.block("soul_overflow", phase, (242, 247), "Soul overflow requires an identified dialog and an explicit disposition",
                    self.image("I_UI_CONFIRM_SAMLL", task="GlobalGame"))
         self.burst(phase, (213, 217))
+        # New OAS uses an image-backed full-screen illustration popup. Its
+        # Android dismissal is a Back key, which this workflow engine exposes.
+        share = self.image("I_UI_SHARE", task="GlobalGame")
+        self.state("illustration_back", phase, (223, 229),
+                   [{"back": True, "delay": 100}, self.set(illustration_dismissed="True", idle_since="elapsed_ms")], share)
         self.reward(phase, (219, 226), clock_reset=True)
         for name, target, interval, line in (
             ("chat", "I_HARVEST_CHAT_CLOSE", 1000, 228),
@@ -534,6 +567,11 @@ class _LoginBuilder:
         self.click("close_zidu_overlay", phase, (248, 255), "I_HARVEST_ZIDU", 0,
                    context=[{"not": confirmation}], before=[self.set(idle_since="elapsed_ms")],
                    projected_rect=["match_x - 200", "match_y - 200", "match_w", "match_h"])
+        # Restart the idle timer once after confirming the screen is outside
+        # the illustration popup. Keep Zidu recognition and its blocker first.
+        self.state("illustration_gone", phase, (223, 229),
+                   [self.set(illustration_dismissed="True", idle_since="elapsed_ms")],
+                   {"not": share}, guard=f"not {self.var('illustration_dismissed')} and {self.var('idle_since')} < 0")
         self.state("visit_courtyard", phase, (257, 262),
                    [self.goto("courtyard_enter", since="elapsed_ms", courtyard_claims=0)],
                    guard=f"enable_courtyard_affairs and not {self.var('courtyard_done')}")
@@ -545,7 +583,7 @@ class _LoginBuilder:
         self.click("sign_popup", phase, (279, 282), "I_HARVEST_SIGN_2", 1500,
                    afterwards=[self.goto("wait_sign_close", since="elapsed_ms")])
         self.click("sign_999", phase, (283, 286), "I_HARVEST_SIGN_999", 1500, clock_reset=True)
-        self.state("visit_mail", phase, (287, 290), [self.goto("mail_enter", mail_intent="''")],
+        self.state("visit_mail", phase, (287, 290), [self.goto("mail_enter", mail_intent="''", since="elapsed_ms")],
                    {"any": [self.image(MAIL_ICON), self.image(MAIL_COPY), self.image(READ_MAIL)]},
                    guard=f"enable_mail and not {self.var('skip_default')}")
         for name, target, interval, line, threshold in (
@@ -557,6 +595,8 @@ class _LoginBuilder:
         self.state("select_soul", phase, (302, 308), [self.goto("soul_first")],
                    self.image("I_HARVEST_SOUL_1"), guard=f"not {self.var('skip_default')}")
         self.harvest_red_close(phase)
+        self.click("user_center_back", phase, (325, 333), "I_UI_BACK_GRAY", 2000,
+                   task="GlobalGame", clock_reset=True)
         idle = self.var("idle_since")
         self.state("idle_start", phase, (316, 318), [self.set(idle_since="elapsed_ms")], guard=f"{idle} < 0")
         self.state("idle_complete", phase, (319, 322), [
@@ -603,6 +643,14 @@ class _LoginBuilder:
         self.state(phase + "_wait", phase, lines, [{"wait": 100}])
 
     def mail(self):
+        # Avoid opening the in-game user center as a mail surface. These
+        # signatures come from SwitchAccountAssets and are image-verified.
+        user_center = self.image("I_SA_USER_CENTER_PROFILE", task="Component_SwitchAccount")
+        switch_account = self.image("I_SA_SWITCH_ACCOUNT_BTN", task="Component_SwitchAccount")
+        self.state("mail_user_center", "mail_enter", (345, 352),
+                   [self.goto("harvest", idle_since="elapsed_ms")], {"any": [user_center, switch_account]})
+        self.state("mail_open_timeout", "mail_enter", (338, 347),
+                   [self.goto("harvest", idle_since="elapsed_ms")], guard=self.expired(15000))
         self.state("mail_opened", "mail_enter", (334, 337), [self.goto("mail_claim", since="elapsed_ms")],
                    self.image(READ_MAIL))
         self.click("open_mail_icon", "mail_enter", (338, 339), MAIL_ICON, 1500)
@@ -691,7 +739,9 @@ def _compile_fragment(source_root, resource_dir, prefix, *, android_login, soul_
     sources = _Sources(Path(source_root))
     pins = {**HARVEST_PINS, **(LOGIN_PINS if android_login else {})}
     for (path, symbol), fingerprint in pins.items():
-        if source_node_hash(sources.node(path, symbol), style="compact-314") != fingerprint:
+        actual = source_node_hash(sources.node(path, symbol), style="compact-314")
+        accepted = fingerprint if isinstance(fingerprint, (tuple, list, set, frozenset)) else (fingerprint,)
+        if actual not in accepted:
             raise ValueError(f"Review changed login/harvest source: {path}::{symbol}")
     builder = _LoginBuilder(sources, resource_dir, prefix, soul_overflow=soul_overflow)
     if android_login:

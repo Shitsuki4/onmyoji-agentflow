@@ -77,6 +77,7 @@ class Clock:
 
 def app_fixture(tmp_path, monkeypatch, *, verified=True, result="completed"):
     app = App(tmp_path / "home", device_factory=lambda _: pytest.fail("offline test opened a device"))
+    app.cfg.data["upstream"]["schedule"]["enabled"] = False
     calls = []
 
     def run(name, instance, params, **kwargs):
@@ -196,14 +197,17 @@ def test_goal_batches_do_not_turn_one_batch_into_daily_completion(tmp_path, monk
 def test_builtin_presets_and_preview_are_read_only(tmp_path):
     assert len(load_plan("all")["items"]) == len(load_plan("daily")["items"]) + len(load_plan("weekly")["items"])
     app = App(tmp_path / "home", device_factory=lambda _: pytest.fail("preview opened device"))
+    app.cfg.data["upstream"]["schedule"]["enabled"] = False
     before = app.ws.head()
     preview = app.plans.preview(path="weekly")
     assert all(row["status"] == "blocked" for row in preview["items"])
     assert app.ws.head() == before and not (app.cfg.home / "marathon" / "preview").exists()
 
 
-def test_plan_pulls_upstream_before_device_lease_and_holds_pending_updates(tmp_path, monkeypatch):
+@pytest.mark.parametrize("auto_publish", [True, False])
+def test_plan_pulls_upstream_before_device_lease_and_keeps_published_version(tmp_path, monkeypatch, auto_publish):
     app, calls = app_fixture(tmp_path, monkeypatch)
+    app.cfg.data["upstream"]["auto_publish"] = auto_publish
     operations = []
 
     def sync(**kwargs):
@@ -213,16 +217,25 @@ def test_plan_pulls_upstream_before_device_lease_and_holds_pending_updates(tmp_p
     app.sync = SimpleNamespace(sync=sync, due=lambda: False)
     monkeypatch.setattr(app.supervisor, "execution", lambda *args: operations.append("device") or nullcontext())
     runner = run_plan(app, Clock(), tmp_path / "run", [{"workflow": "home"}], sync_before_start=True)
-    assert operations == ["sync"] and not calls and "上游同步" in runner.stop_reason
-    assert app.store.marathon_jobs()[0]["status"] == "stopped"
+    if auto_publish:
+        assert operations == ["sync", "device"] and calls == ["home"]
+        assert "上游同步" not in runner.stop_reason
+        assert runner.warnings and app.store.marathon_jobs()[0]["status"] == "finished"
+    else:
+        assert operations == ["sync"] and not calls and "上游同步" in runner.stop_reason
+        assert app.store.marathon_jobs()[0]["status"] == "stopped"
 
 
-def test_unchanged_sync_still_holds_an_older_pending_resource_update(tmp_path, monkeypatch):
+@pytest.mark.parametrize("auto_publish", [True, False])
+def test_older_pending_resource_update_uses_publishing_policy(tmp_path, monkeypatch, auto_publish):
     app, calls = app_fixture(tmp_path, monkeypatch)
+    app.cfg.data["upstream"]["auto_publish"] = auto_publish
     app.sync = SimpleNamespace(sync=lambda **kwargs: SimpleNamespace(status="unchanged", details={}), due=lambda: False)
     app.store.execute("INSERT INTO changes(workflow,status) VALUES ('upstream-sync','waiting_user')")
-    run_plan(app, Clock(), tmp_path / "run", [{"workflow": "home"}], sync_before_start=True)
-    assert not calls
+    runner = run_plan(app, Clock(), tmp_path / "run", [{"workflow": "home"}], sync_before_start=True)
+    assert calls == (["home"] if auto_publish else [])
+    if auto_publish:
+        assert runner.warnings and "上游同步" not in runner.stop_reason
 
 
 def test_goal_proven_complete_by_scan_unblocks_dependency_without_replaying_battles(tmp_path, monkeypatch):

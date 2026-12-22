@@ -58,8 +58,13 @@ states:
     delay: 1800
 - id: courtyard
   when:
-    text: 探索
-    region: [560, 110, 200, 180]
+    all:
+    - text: 式神录
+      region: [1080, 640, 110, 55]
+    - text: 阴阳寮
+      region: [515, 640, 120, 55]
+    - text: 探索
+      region: [560, 110, 200, 180]
   do:
   - click_found: true
     offset: [-10, -8, 10, 8]

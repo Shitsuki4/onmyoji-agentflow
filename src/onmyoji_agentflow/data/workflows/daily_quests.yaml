@@ -104,8 +104,10 @@ states:
 - id: courtyard_done
   desc: 两次都没进去，停
   when:
-    text: 式神录
-    region: [1080, 640, 110, 55]
+    all:
+    - expr: opened >= 2
+    - text: 式神录
+      region: [1080, 640, 110, 55]
   do:
   - stop:
       reason: 没能打开花合战

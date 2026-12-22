@@ -13,6 +13,9 @@ PINS = {
     "tasks/Component/Costume/config.py": "f1f86fa6019b673280a31b7442a4e1df0dbabcfcd11c50c05c7517ad8847dfc2",
     "module/atom/gif.py": "1e20c9cf61868c24b64d6b9269c27cd1e8168db0bb6cc10cc863d32d08991811",
 }
+RECENT_ASSET_PINS = {
+    "tasks/Component/Costume/assets.py": "da2e9ea6c39613640315428750f8553265d19beeca9b9695b0a4dffb0676a182",
+}
 CONTROLS = ("I_CHECK_MAIN", "I_MAIN_GOTO_EXPLORATION", "I_MAIN_GOTO_SUMMON", "I_MAIN_GOTO_TOWN")
 
 
@@ -24,7 +27,9 @@ def bind_courtyard_costume(source, resources, raw, costume, *, bind_pet_house=Fa
         return
     for filename, expected in PINS.items():
         content = (source / filename).read_text(encoding="utf-8-sig")
-        if hashlib.sha256(content.encode()).hexdigest() != expected:
+        actual = hashlib.sha256(content.encode()).hexdigest()
+        accepted = {expected, RECENT_ASSET_PINS.get(filename)}
+        if actual not in accepted:
             raise ValueError(f"OAS courtyard costume source fingerprint mismatch: {filename}")
 
     document = load_resource_file(resources / "Component_Costume.yaml")

@@ -7,6 +7,14 @@ title: 探索（个人）
 desc: 探索时优先挑战首领，小怪可按经验或掉落筛选。找不到目标时滑动地图，达到上限后退出重进。
 resources: [assttyys/colors.yaml]
 inline_resources:
+  探索地图界面_实机兼容:
+    type: colors
+    points: [[36, 36, '#f7e3a5'], [117, 26, '#f7efb5'], [1164, 25, '#d6b289'], [1223, 23, '#d6ad86'], [1165, 157, '#c4ae89']]
+    desc: MuMu 12 1280x720 探索地图兼容标记，避开动态角色或引导覆盖的像素点
+  探索地图界面_实机兼容_暗色:
+    type: colors
+    points: [[36, 36, '#b8a97a'], [117, 26, '#bbb289'], [1164, 25, '#a18566'], [1223, 23, '#9f8263'], [1165, 157, '#938363']]
+    desc: MuMu 12 1280x720 暗色探索地图兼容标记，来自稳定实机截图
   chapter_xy:
     type: click
     rect: [1111, 464, 1131, 478]
@@ -328,6 +336,8 @@ states:
       - colors: &id011 [[995, 580, '#5e3e2f'], [1081, 581, '#583826'], [1041, 601, '#e1d5c0'], [1047, 659, '#e6dac5'], [1003, 676, '#3b2118'], [1076, 672, '#351f18']]
       - colors: &id012 [[898, 583, '#523428'], [942, 589, '#e4dac3'], [978, 625, '#e1d6c0'], [1133, 659, '#e2d7c1'], [1132, 596, '#e7dbc4']]
       - res: 探索地图界面
+      - res: 探索地图界面_实机兼容
+      - res: 探索地图界面_实机兼容_暗色
     - expr: rounds >= max_rounds
   do:
   - stop:
@@ -578,7 +588,10 @@ states:
   when:
     all:
     - expr: chapter_selection == '坐标'
-    - res: 探索地图界面
+    - any:
+      - res: 探索地图界面
+      - res: 探索地图界面_实机兼容
+      - res: 探索地图界面_实机兼容_暗色
   do:
   - click:
       x_param: chapter_x
@@ -593,9 +606,17 @@ states:
   from: 'assttyys 014 #1（按新版界面改写）'
   when:
     all:
-    - res: 探索地图界面
-    - find: 探索_主线章节标题
-      pick: last
+    - any:
+      - res: 探索地图界面
+      - res: 探索地图界面_实机兼容
+      - res: 探索地图界面_实机兼容_暗色
+    - any:
+      - find: 探索_主线章节标题
+        pick: last
+      - text: ''
+        pattern: 第[一二三四五六七八九十百零两0-9]+章
+        region: [1040, 200, 240, 400]
+        pick: last
   do:
   - click_found: true
     offset: [-12, 2, 10, 12]
@@ -607,7 +628,10 @@ states:
   desc: 探索大地图，章节列表没显示：点右侧「主线」标签
   when:
     all:
-    - res: 探索地图界面
+    - any:
+      - res: 探索地图界面
+      - res: 探索地图界面_实机兼容
+      - res: 探索地图界面_实机兼容_暗色
     - expr: tab_clicks < 2
   do:
   - click: main_tab
@@ -617,7 +641,10 @@ states:
 - id: chapter_map
   desc: 探索大地图，认不出章节列表时按固定坐标点章节（可改 chapter_xy）
   when:
-    res: 探索地图界面
+    any:
+    - res: 探索地图界面
+    - res: 探索地图界面_实机兼容
+    - res: 探索地图界面_实机兼容_暗色
   do:
   - click: chapter_xy
     delay: 1000
@@ -660,6 +687,12 @@ states:
   when:
     all:
     - expr: rounds < max_rounds
+    - not:
+        any:
+        - text: 式神录
+          region: [1080, 640, 110, 55]
+        - text: 阴阳寮
+          region: [515, 640, 120, 55]
     - text: 加成
       region: [345, 15, 80, 80]
     - text: 召唤

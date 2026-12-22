@@ -1,11 +1,13 @@
 import copy
 import datetime as dt
 import json
+import os
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -116,8 +118,11 @@ def test_cross_process_mutex_and_recovery(tmp_path):
     path = tmp_path / "physical.lock"
     script = "from pathlib import Path; from onmyoji_agentflow.runtime import FileMutex; import sys; " \
              "lock=FileMutex(Path(sys.argv[1])); lock.__enter__(); print('locked',flush=True); sys.stdin.readline()"
+    env = os.environ.copy()
+    source_root = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (source_root, env.get("PYTHONPATH"))))
     process = subprocess.Popen([sys.executable, "-c", script, str(path)], stdin=subprocess.PIPE,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
     try:
         assert process.stdout.readline().strip() == "locked"
         with pytest.raises(DeviceBusy):

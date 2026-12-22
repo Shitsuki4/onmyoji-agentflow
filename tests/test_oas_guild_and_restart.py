@@ -31,6 +31,23 @@ def oas_stage(inert_source, converted):
     return stage, inert_source, folder
 
 
+def test_restart_compiler_requires_shared_login_resources(inert_source, tmp_path):
+    from onmyoji_agentflow.convert.oas_guild_and_restart import compile_restart_candidate
+
+    from onmyoji_agentflow.convert.oas import convert
+
+    resources = tmp_path / "resources/upstream/oas"
+    report = convert(inert_source, resources, tasks=["Restart"])
+    # OAS currently declares one stale, missing image for the scroll-close
+    # area. The native path uses the separate valid I_LOGIN_SCROOLL_CLOSE
+    # image. Keep the source report incomplete while the compiler may still
+    # safely build with the existing required image.
+    assert report["tasks"]["Restart"]["status"] == "incomplete"
+    raw = compile_restart_candidate(inert_source, resources)
+    assert raw["name"] == "oas_restart_natively_staged"
+    assert raw["oas_restart_contract"]["source"] == "tasks/Restart/script_task.py"
+
+
 def _run(raw, root, frames, *, params=None, initial_vars=None, ocr_single=None, ocr_int=None, confirm=None):
     wf = load_workflow(raw, [root])
     aliases = {}

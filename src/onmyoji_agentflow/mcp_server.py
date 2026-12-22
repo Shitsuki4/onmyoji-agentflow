@@ -941,6 +941,8 @@ def serve_stdio(server: MCPServer, inp=None, out=None, workers: int = 8) -> None
                     pool.submit(run, m)
     finally:
         schedule_stop.set()
+        if schedule_thread is not None:
+            schedule_thread.join(timeout=5)
         for slot in list(pending.values()):
             slot["closed"] = True
             slot["event"].set()
@@ -974,24 +976,27 @@ def make_http_handler(server: MCPServer, token: str | None = None, path: str = "
 
         def _guard(self) -> bool:
             """Only local clients: Host and Origin must be loopback (DNS rebinding), token when set."""
+            def reject(code: int, message: str) -> bool:
+                # Rejected POST bodies have not been consumed.  Closing the
+                # HTTP/1.1 connection prevents unread body bytes from being
+                # parsed as a subsequent request on the same socket.
+                self.close_connection = True
+                self._send(code, {"error": message}, {"Connection": "close"})
+                return False
+
             host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").startswith("[") \
                 else (self.headers.get("Host") or "").split("]")[0] + "]"
             if host and not _loopback(host):
-                self._send(403, {"error": "只接受本机访问"})
-                return False
+                return reject(403, "只接受本机访问")
             origin = self.headers.get("Origin")
             if origin and origin != "null" and not _loopback(urlparse(origin).hostname or ""):
-                self._send(403, {"error": "不接受网页跨站访问"})
-                return False
+                return reject(403, "不接受网页跨站访问")
             if origin == "null":
-                self._send(403, {"error": "不接受网页跨站访问"})
-                return False
+                return reject(403, "不接受网页跨站访问")
             if token and not secrets.compare_digest(self.headers.get("Authorization", ""), f"Bearer {token}"):
-                self._send(401, {"error": "需要 Authorization: Bearer <token>"})
-                return False
+                return reject(401, "需要 Authorization: Bearer <token>")
             if urlparse(self.path).path != path:
-                self._send(404, {"error": f"MCP 地址是 {path}"})
-                return False
+                return reject(404, f"MCP 地址是 {path}")
             return True
 
         def do_GET(self):
@@ -1068,8 +1073,11 @@ def serve_http(server: MCPServer, host: str, port: int, token: str | None = None
     schedule_stop = threading.Event()
     if (server.app.cfg["upstream"].get("schedule") or {}).get("enabled"):
         from .sync import schedule_loop
-        threading.Thread(target=schedule_loop, args=(server.app.sync, schedule_stop),
-                         daemon=True, name="mcp-http-sync-schedule").start()
+        schedule_thread = threading.Thread(target=schedule_loop, args=(server.app.sync, schedule_stop),
+                                           daemon=True, name="mcp-http-sync-schedule")
+        schedule_thread.start()
+    else:
+        schedule_thread = None
     real_port = httpd.server_address[1]
     shown = f"[{host.strip('[]')}]" if ":" in host else host
     print(f"MCP 服务已启动：http://{shown}:{real_port}/mcp  （只接受本机访问，Ctrl+C 退出）", file=sys.stderr)
@@ -1079,4 +1087,6 @@ def serve_http(server: MCPServer, host: str, port: int, token: str | None = None
         pass
     finally:
         schedule_stop.set()
+        if schedule_thread is not None:
+            schedule_thread.join(timeout=5)
         httpd.server_close()

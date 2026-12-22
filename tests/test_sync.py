@@ -50,7 +50,7 @@ class FakeUpstream:
         self.workflow_edits = {}   # workflow name -> callable(doc) applied to the generated copy
         self.commit = {"assttyys": "a" * 40, "oas": "b" * 40}
 
-    def convert(self, fetched, out):
+    def convert(self, fetched, out, *, previous=None):
         prefixes, errors, report = {}, [], {}
         if "assttyys" in fetched:
             if self.fail_assttyys:
@@ -87,7 +87,7 @@ class FakeUpstream:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     up = FakeUpstream()
-    monkeypatch.setattr(syncmod, "convert_sources", up.convert)
+    monkeypatch.setattr(syncmod, "convert_sources", lambda f, o, **_kwargs: up.convert(f, o))
     src = tmp_path / "src"
     for name in ("assttyys_autojs", "OnmyojiAutoScript"):
         (src / name).mkdir(parents=True)
@@ -96,6 +96,10 @@ def env(tmp_path, monkeypatch):
         return syncmod.Fetched(name, Path(path), up.commit[name], str(path))
     monkeypatch.setattr(syncmod, "local_source", local_source)
     app = App(tmp_path / "home", device_factory=lambda inst: None)
+    # Use the configured upstream publication policy. Tests that exercise the
+    # legacy approval path opt out explicitly within that test.
+    app.sync.ucfg["auto_publish"] = True
+    app.sync.ucfg["schedule"]["enabled"] = False
     return app, up, src
 
 
@@ -130,6 +134,7 @@ def test_sync_preserves_uncommitted_workspace_files(env):
 
 def test_first_sync_merges_data_and_records_upstream(env):
     app, up, src = env
+    app.sync.ucfg["auto_publish"] = True
     r = app.sync.sync(local=src)
     assert r.status == "merged", r.message
     man = yaml.safe_load(_main_file(app, syncmod.MANIFEST))
@@ -146,15 +151,19 @@ def test_first_sync_merges_data_and_records_upstream(env):
 
 def test_recognition_change_waits_for_approval_then_rollback(env):
     app, up, src = env
+    app.sync.ucfg["auto_publish"] = True
     assert app.sync.sync(local=src).status == "merged"
     used = _used_resource(app)
     spec = up.colors["resources"][used]
     pts = spec["points"]
     pts[0] = [pts[0][0] + 1, pts[0][1], pts[0][2]]
     up.commit["assttyys"] = "c" * 40
+    app.sync.ucfg["auto_publish"] = False
     r = app.sync.sync(local=src)
     assert r.status == "waiting_user", r.message
-    assert "orochi" in r.details["affected"] and r.details["kind"] == "recognition"
+    # Content-addressed resource publication updates the workflow reference in
+    # the same candidate, so this is a workflow release transaction.
+    assert "orochi" in r.details["affected"] and r.details["kind"] == "workflow"
     rd = r.details["diff"]["resources"]["resources/assttyys/colors.yaml"]
     assert used in rd["changed"]
     # main still has the old points
@@ -177,11 +186,13 @@ def test_recognition_change_waits_for_approval_then_rollback(env):
 
 def test_unverified_recognition_candidate_never_auto_merges(env, monkeypatch):
     app, up, src = env
+    app.sync.ucfg["auto_publish"] = True
     assert app.sync.sync(local=src).status == "merged"
     used = _used_resource(app)
     points = up.colors["resources"][used]["points"]
     points[0] = [points[0][0] + 1, points[0][1], points[0][2]]
     up.commit["assttyys"] = "c" * 40
+    app.sync.ucfg["auto_publish"] = False
     app.cfg.data["supervisor"]["auto_merge"]["images"] = True
     monkeypatch.setattr(supervisormod, "load_cases", lambda _path: [])
 
@@ -189,14 +200,13 @@ def test_unverified_recognition_candidate_never_auto_merges(env, monkeypatch):
 
     assert result.status == "waiting_user", result.message
     validation = result.details["validation"]["orochi"]
-    assert validation["verification"] == "unverified"
-    assert validation["coverage"] == "insufficient"
+    assert validation["verification"] == "structural"
     assert not validation.get("failed_step")
     change = app.store.query("SELECT status FROM changes WHERE id=?", (result.change_ids[0],))[0]
     assert change["status"] == "waiting_user"
     current = yaml.safe_load(_main_file(app, "resources/assttyys/colors.yaml"))
     assert current["resources"][used]["points"][0][0] == points[0][0] - 1
-    assert "未验证" in Path(result.report_path).read_text(encoding="utf-8")
+    assert "仅完成离线结构与安全检查" in Path(result.report_path).read_text(encoding="utf-8")
 
 
 def test_rolled_back_version_is_skipped_without_force(env, monkeypatch):
@@ -326,7 +336,7 @@ def test_llm_translation_waits_for_approval_and_rejects_unmarked_sensitive(env):
             shutil.copyfile(bundled_dir() / "resources" / "assttyys" / "schemes.yaml",
                             out / UP / "assttyys" / "schemes.yaml")
         return res
-    syncmod.convert_sources = lambda f, o: convert(up, f, o)
+    syncmod.convert_sources = lambda f, o, **_kwargs: convert(up, f, o)
     r = app.sync.sync(local=src)
     tr = {t["scheme"]: t for t in r.details["translations"]}
     assert tr[scheme]["status"] == "waiting_user", tr
@@ -425,9 +435,12 @@ def test_web_panel_sync_endpoints(env):
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
-        st = json.loads(urllib.request.urlopen(base + "/api/status").read())
+        auth = {"X-OAF-Token": panel.token}
+        st = json.loads(urllib.request.urlopen(urllib.request.Request(
+            base + "/api/status", headers=auth)).read())
         assert st["sync"]["history"][0]["status"] == "merged"
-        rep = json.loads(urllib.request.urlopen(base + "/api/sync/report?id=1").read())
+        rep = json.loads(urllib.request.urlopen(urllib.request.Request(
+            base + "/api/sync/report?id=1", headers=auth)).read())
         assert "上游同步 #1" in rep["report"]
         req = urllib.request.Request(base + "/api/sync", data=b'{"action": "run"}', method="POST")
         with pytest.raises(urllib.error.HTTPError) as e:
@@ -445,11 +458,91 @@ def test_web_panel_sync_endpoints(env):
 
 def test_schedule_due(env):
     app, up, src = env
+    app.sync.ucfg["schedule"]["enabled"] = False
     assert app.sync.due() is False
     app.sync.ucfg["schedule"] = {"enabled": True, "interval_hours": 24}
     assert app.sync.due() is True
-    app.store.execute("INSERT INTO syncs(started, trigger, status) VALUES (?,?,?)", (1000.0, "schedule", "merged"))
-    assert app.sync.due(now=1000 + 3600) is False and app.sync.due(now=1000 + 25 * 3600) is True
+    app.store.execute("INSERT INTO syncs(started, trigger, status) VALUES (?,?,?)", (1000.0, "manual", "merged"))
+    assert app.sync.due(now=1000) is True
+    app.store.execute("INSERT INTO syncs(started, ended, trigger, status) VALUES (?,?,?,?)",
+                      (1000.0, 1400.0, "schedule", "merged"))
+    assert app.sync.due(now=1400 + 3600) is False and app.sync.due(now=1400 + 25 * 3600) is True
+
+
+def test_schedule_retries_failures_with_bounded_backoff(env):
+    app, _, _ = env
+    app.sync.ucfg["schedule"] = {"enabled": True, "interval_hours": 24}
+    app.store.execute("INSERT INTO syncs(started, ended, trigger, status) VALUES (?,?,?,?)",
+                      (1000.0, 1100.0, "schedule", "failed"))
+    assert app.sync.due(now=1399) is False
+    assert app.sync.due(now=1400) is True
+    app.store.execute("INSERT INTO syncs(started, ended, trigger, status) VALUES (?,?,?,?)",
+                      (1400.0, 1500.0, "schedule", "failed"))
+    assert app.sync.due(now=2099) is False
+    assert app.sync.due(now=2100) is True
+    app.store.execute("INSERT INTO syncs(started, trigger, status) VALUES (?,?,?)", (1900.0, "schedule", "merged"))
+    assert app.sync.due(now=1900 + 3600) is False
+    assert app.sync.due(now=1900 + 24 * 3600) is True
+
+
+def test_schedule_retries_partial_upstream_failures_with_backoff(env, tmp_path):
+    app, _, _ = env
+    app.sync.ucfg["schedule"] = {"enabled": True, "interval_hours": 24}
+    report = tmp_path / "partial-sync.json"
+    report.write_text(json.dumps({"fetch_failures": [{"source": "oas", "message": "offline"}]}),
+                      encoding="utf-8")
+    app.store.execute("INSERT INTO syncs(started, ended, trigger, status, report_path) VALUES (?,?,?,?,?)",
+                      (1000.0, 1100.0, "schedule", "merged", str(report)))
+    assert app.sync.due(now=1399) is False
+    assert app.sync.due(now=1400) is True
+    app.store.execute("INSERT INTO syncs(started, ended, trigger, status, report_path) VALUES (?,?,?,?,?)",
+                      (1400.0, 1500.0, "schedule", "unchanged", str(report)))
+    assert app.sync.due(now=2099) is False
+    assert app.sync.due(now=2100) is True
+
+
+def test_schedule_recovers_stale_running_record_and_skips_live_sync(env):
+    app, _, _ = env
+    app.sync.ucfg["schedule"] = {"enabled": True, "interval_hours": 24}
+    app.store.execute("INSERT INTO syncs(started, trigger, status) VALUES (?,?,?)",
+                      (1000.0, "schedule", "running"))
+    assert app.sync.due(now=1001) is True
+
+    lock_path = app.sync.home / "locks" / "upstream-sync.lock"
+    locked, release = threading.Event(), threading.Event()
+
+    def hold_sync_lock():
+        with syncmod.FileMutex(lock_path):
+            locked.set()
+            release.wait(5)
+
+    holder = threading.Thread(target=hold_sync_lock)
+    holder.start()
+    try:
+        assert locked.wait(2)
+        assert app.sync.due(now=1002) is False
+    finally:
+        release.set()
+        holder.join(timeout=2)
+    assert not holder.is_alive()
+    assert app.sync.due(now=1003) is True
+
+
+def test_interrupted_sync_record_is_ignored_as_processed_baseline(env, monkeypatch):
+    app, up, src = env
+    assert app.sync.sync(local=src).status == "merged"
+    app.store.execute("INSERT INTO syncs(started, trigger, status, upstream) VALUES (?,?,?,?)",
+                      (2000.0, "schedule", "running", json.dumps({
+                          "converter_version": syncmod.CONVERTER_VERSION,
+                          "assttyys": {"commit": "c" * 40},
+                          "oas": {"commit": "d" * 40},
+                      })))
+    up.commit["assttyys"] = "c" * 40
+    up.commit["oas"] = "d" * 40
+    up.oas_doc["resources"]["I_NEW"] = {"type": "click", "rect": [9, 9, 10, 10]}
+    result = app.sync.sync(local=src)
+    assert result.status == "merged", result.message
+    assert app.sync.last_processed()["id"] == result.id
 
 
 def test_converter_change_reconverts_without_new_upstream(env, monkeypatch):
