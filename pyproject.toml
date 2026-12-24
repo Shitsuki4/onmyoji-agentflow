@@ -8,12 +8,11 @@ dynamic = ["version"]
 description = "阴阳师 MuMu 12 工作流引擎：增量转换 assttyys_autojs 与 OnmyojiAutoScript 脚本，提供可诊断、可回滚的 YAML 工作流、模拟器运行和本机面板"
 readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "GPL-3.0-or-later"}
+license = "GPL-3.0-or-later"
 authors = [{name = "Shitsuki4"}]
 keywords = ["onmyoji", "mumu", "adb", "automation", "workflow"]
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Natural Language :: Chinese (Simplified)",
